@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - PATCH /api/v1/employee/substitutes/{id}
+        Actualiza los campos fecha_fin y/o status de un suplente.
+        El UPDATE usa COALESCE: si el campo no viene en el body, conserva el valor actual.
+        Body (ambos opcionales):
+        {
+          "fecha_fin": "2026-12-31",   <- null para limpiar la fecha
+          "status":    false
+        }
+        Para forzar fecha_fin a NULL, enviar: "fecha_fin": null y "clear_fecha_fin": true
+    -->
+    <flow name="sapi-patch-substitute-flow" doc:id="sapi-vac-patch-flow-001">
+        <set-variable variableName="requestPayload" value="#[payload]"
+            doc:name="Save Payload"   doc:id="sapi-vac-patch-var-payload-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-patch-log-start-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'id': vars.substituteId}]" />
+
+        <!-- Validar que venga al menos uno de los campos -->
+        <choice doc:name="¿Al menos un campo presente?" doc:id="sapi-vac-patch-validate-001">
+            <when expression="#[(vars.requestPayload.fecha_fin == null) and (vars.requestPayload.status == null)]">
+                <set-variable variableName="httpStatus" value="400" doc:id="sapi-vac-patch-var-400-001" />
+                <raise-error type="APP:BAD_REQUEST"
+                    description="Se requiere al menos un campo: 'fecha_fin' o 'status'. Para limpiar la fecha enviar fecha_fin con valor 'null'" />
+            </when>
+        </choice>
+
+        <try doc:name="Try DB Update" doc:id="sapi-vac-patch-try-001">
+            <db:update doc:name="UPDATE usuarios_suplentes"
+                doc:id="sapi-vac-patch-update-001"
+                config-ref="PostgreSQL_Config"
+                target="rowsAffected">
+                <db:sql><![CDATA[UPDATE usuarios_suplentes
+SET
+    fecha_fin = CASE
+                    WHEN :hasFechaFin = FALSE           THEN fecha_fin
+                    WHEN :clearFechaFin = TRUE          THEN NULL
+                    ELSE TO_DATE(:fechaFin, 'YYYY-MM-DD')
+                END,
+    status    = COALESCE(:status, status)
+WHERE id = :id]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "id"           : vars.substituteId as Number,
+    "hasFechaFin"  : (vars.requestPayload.fecha_fin != null),
+    "clearFechaFin": (vars.requestPayload.fecha_fin == "null"),
+    "fechaFin"     : (if (vars.requestPayload.fecha_fin != null and vars.requestPayload.fecha_fin != "null") vars.requestPayload.fecha_fin else "1900-01-01"),
+    "status"       : (vars.requestPayload.status default null)
+}]]]></db:input-parameters>
+            </db:update>
+
+            <!-- Validar si el registro existía. db:update devuelve { affectedRows: N } (objeto),
+                 por eso se compara .affectedRows y no el objeto directo. -->
+            <choice doc:name="¿Filas afectadas?" doc:id="sapi-vac-patch-choice-001">
+                <when expression="#[((vars.rowsAffected.affectedRows default vars.rowsAffected) default 0) == 0]">
+                    <set-variable variableName="httpStatus" value="404" doc:id="sapi-vac-patch-var-404-001" />
+                    <raise-error type="APP:NOT_FOUND"
+                        description="#['No existe suplente con id: ' ++ (vars.substituteId default '')]" />
+                </when>
+                <otherwise>
+                    <ee:transform doc:name="Format Success Response" doc:id="sapi-vac-patch-transform-001">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status"  : "200",
+    "message" : "Suplente actualizado correctamente",
+    "data"    : {
+        "id"     : vars.substituteId as Number,
+        "updated": {
+            (if (vars.requestPayload.fecha_fin != null or vars.requestPayload.status != null)
+                (vars.requestPayload filterObject ((value) -> value != null))
+            else {})
+        }
+    }
+}]]></ee:set-payload>
+                        </ee:message>
+                        <ee:variables>
+                            <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                            <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                </otherwise>
+            </choice>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:name="DB Connectivity Error" doc:id="sapi-vac-patch-err-conn-001">
+                    <logger level="ERROR" doc:id="sapi-vac-patch-log-conn-001"
+                        message="#['DB Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="503" doc:id="sapi-vac-patch-var-503-001" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:name="DB Query Error" doc:id="sapi-vac-patch-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-patch-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="500" doc:id="sapi-vac-patch-var-500-001" />
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-patch-log-resp-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': flow.name, 'tracingId': correlationId default '', 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+
+        <error-handler>
+            <on-error-propagate type="APP:BAD_REQUEST" doc:name="On Error Bad Request" doc:id="sapi-vac-patch-eh-br-001">
+                <logger level="ERROR" doc:id="sapi-vac-patch-eh-br-log-001"
+                    message="#['Bad Request | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                <ee:transform doc:name="Transform 400" doc:id="sapi-vac-patch-eh-br-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-003",
+        "code": 4003,
+        "title": "BAD_REQUEST",
+        "message": "Solicitud inválida.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[400]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:NOT_FOUND" doc:name="On Error Not Found" doc:id="sapi-vac-patch-eh-nf-001">
+                <logger level="ERROR" doc:id="sapi-vac-patch-eh-nf-log-001"
+                    message="#['Not Found | ' ++ flow.name ++ ' | id=' ++ (vars.substituteId default '') ++ ' | ' ++ error.description]" />
+                <ee:transform doc:name="Transform 404" doc:id="sapi-vac-patch-eh-nf-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-002",
+        "code": 4002,
+        "title": "NOT_FOUND",
+        "message": "Registro no encontrado.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:name="On Error Connectivity" doc:id="sapi-vac-patch-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-patch-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No es posible conectar con la base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:name="On Error DB Query" doc:id="sapi-vac-patch-eh-db-001">
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-patch-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 4010,
+        "title": "DB_ERROR",
+        "message": "Error al ejecutar la actualización en base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true"
+                doc:name="On Error General" doc:id="sapi-vac-patch-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-patch-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-patch-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-007",
+        "code": 4007,
+        "title": "INTERNAL_ERROR",
+        "message": "Error interno del servidor.",
+        "description": error.errorType.identifier
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

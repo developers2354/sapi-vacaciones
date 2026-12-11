@@ -1,0 +1,336 @@
+#%RAML 1.0
+title: SAPI Vacaciones v2
+version: v1
+baseUri: https://{host}/api/v1
+mediaType: application/json
+
+# ============================================================================
+# SPEC COMPANION (documentación). sapi-vacaciones NO usa APIKit: enruta por
+# choice (regex de requestPath) en sapi-vacaciones.xml + listeners propios en
+# vacation-jobs.xml, notifications.xml y email-notifications.xml. Este RAML documenta los endpoints
+# reales y NO se cablea a ningún router.
+# ============================================================================
+
+types:
+  GenericResponse:
+    type: object
+  EmailNotificationRequest:
+    type: object
+    additionalProperties: false
+    properties:
+      eventId: { type: string, required: true }
+      eventType:
+        type: string
+        required: true
+        enum: [ VACATION_APPROVED, VACATION_REJECTED, VACATION_REQUESTED, VACATION_CANCELLED ]
+      absenceId: { type: string, required: true }
+      recipient:
+        type: object
+        required: true
+        properties:
+          personId: { type: string, required: true }
+          name: { type: string, required: true }
+          email: { type: string, required: true }
+      vacation:
+        type: object
+        required: true
+        properties:
+          employeeName: { type: string, required: true }
+          startDate: { type: string, required: true, example: "25/09/2026" }
+          endDate: { type: string, required: true, example: "26/09/2026" }
+          totalDays: { type: string, required: true, example: "1.5" }
+          comments: { type: string | nil, required: false }
+          previousStatus: { type: string | nil, required: false }
+
+/catalog/reasons:
+  get:
+    description: Catálogo de motivos de vacaciones (PostgreSQL).
+    responses:
+      200:
+        body:
+          application/json:
+            type: GenericResponse
+
+/employee/substitutes:
+  get:
+    description: Listar todos los suplentes.
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+  post:
+    description: |
+      Registrar un suplente. Body: numEmpleado (corto/PersonNumber), personId
+      (PersonId largo de Oracle — OBLIGATORIO, 400 si falta; candado anti-duplicados
+      y filtros usan esta columna), nombrePersona, fechaAlta, fechaFin,
+      assignmentIdGerente, personIdGerente, puesto.
+    body:
+      application/json:
+        type: object
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+  /{id}:
+    uriParameters:
+      id:
+        type: string
+    get:
+      description: Obtener suplente por id.
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+    patch:
+      description: Actualizar suplente.
+      body:
+        application/json:
+          type: object
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+    delete:
+      description: Eliminar (desactivar) suplente.
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+  /manager/{personIdGerente}:
+    uriParameters:
+      personIdGerente:
+        type: string
+    get:
+      description: Listar suplentes por gerente.
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+
+/additional-days:
+  /today:
+    get:
+      description: |
+        Guard (1/día): indica si ya hubo asignación de días adicionales HOY (día natural MX)
+        para esa persona. Lo usa el XAPI antes de llamar a Oracle. Respuesta: { allowed, count, ultima_asignacion }.
+      queryParameters:
+        numEmpleado:
+          type: string
+          required: true
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+  /history/{personId}:
+    uriParameters:
+      personId:
+        type: string
+    get:
+      description: Histórico anual de días adicionales.
+      queryParameters:
+        year:
+          type: string
+          required: false
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+  /log:
+    post:
+      description: Registrar log de días adicionales asignados.
+      body:
+        application/json:
+          type: object
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+  /outbox:
+    post:
+      description: Outbox (DLQ) para reintentar log de días adicionales.
+      body:
+        application/json:
+          type: object
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+
+/vacation-authorizers:
+  get:
+    description: |
+      Lista, por ausencia, quién autorizó/rechazó (DISTINCT ON absence_id) para un empleado.
+      Consulta log_vacation_action_jobs filtrando por employee_person_id.
+    queryParameters:
+      employeePersonId:
+        type: string
+        required: true
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+
+/vacation-jobs:
+  post:
+    description: Registrar un job de acción de vacación (status PROCESSING).
+    body:
+      application/json:
+        type: object
+    responses:
+      201: { body: { application/json: { type: GenericResponse } } }
+  /{jobId}:
+    uriParameters:
+      jobId:
+        type: string
+    get:
+      description: Consultar estado de un job (polling).
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+    patch:
+      description: Actualizar estado de un job (SUCCESS|FAILED).
+      body:
+        application/json:
+          type: object
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+
+/notifications:
+  post:
+    description: Insertar una notificación.
+    body:
+      application/json:
+        type: object
+    responses:
+      201: { body: { application/json: { type: GenericResponse } } }
+  get:
+    description: Notificaciones no leídas de un empleado.
+    queryParameters:
+      personId:
+        type: string
+        required: true
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+  /read:
+    patch:
+      description: Marcar notificaciones como leídas.
+      queryParameters:
+        personId:
+          type: string
+          required: true
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+
+/email-notifications:
+  post:
+    description: |
+      Endpoint interno fire-and-forget para correo de vacaciones. Responde 202 y
+      realiza SMTP en un async sin outbox ni reintentos. Un correo inválido o con
+      patrón ^[A-Za-z][0-9]{8}@ se omite con status SKIPPED. Los errores SMTP no
+      afectan PostgreSQL, push ni la operación pública que originó el evento.
+    body:
+      application/json:
+        type: EmailNotificationRequest
+        example:
+          eventId: VACATION_APPROVED-300004892006607
+          eventType: VACATION_APPROVED
+          absenceId: "300004892006607"
+          recipient:
+            personId: "300000000000101"
+            name: Colaborador Ejemplo
+            email: colaborador@example.com
+          vacation:
+            employeeName: Colaborador Ejemplo
+            startDate: "25/09/2026"
+            endDate: "26/09/2026"
+            totalDays: "1"
+            comments: Comentario del jefe directo
+            previousStatus: SCHEDULED
+    responses:
+      202:
+        description: ACCEPTED para envío asíncrono o SKIPPED por correo no elegible.
+        body: { application/json: { type: GenericResponse } }
+      400:
+        description: eventType no permitido o campos obligatorios ausentes.
+        body: { application/json: { type: GenericResponse } }
+
+/devices:
+  post:
+    description: Registra o reemplaza el token Firebase de un dispositivo.
+    body:
+      application/json:
+        type: object
+        properties:
+          personId:
+            type: string
+            required: true
+          numemp:
+            type: string | integer
+            required: true
+          firebaseToken:
+            type: string
+            required: true
+          platform:
+            type: string
+            required: false
+            default: UNKNOWN
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+      500: { body: { application/json: { type: GenericResponse } } }
+
+/security/substitutions:
+  get:
+    description: |
+      Suplencias VIGENTES HOY de personId (status true, fecha_alta <= hoy, fecha_fin vacía o >= hoy).
+      Lo usa bapi para autorizar (gerentes a los que el usuario suple).
+    queryParameters:
+      personId:
+        type: string
+        required: true
+    responses:
+      200:
+        body:
+          application/json:
+            example: |
+              [ { "personIdGerente": "300000000000102", "assignmentIdGerente": "300000008998601" } ]
+
+/portal/permissions:
+  get:
+    description: |
+      Registros activos de public.portal_permisos (pantalla de administración).
+      Cada elemento: numEmpleado, personId, nombrePersona, rol, puedeVerBajas, status,
+      otorgadoPor, fechaAlta, updatedAt, permisos[].
+    queryParameters:
+      rol:
+        type: string
+        required: false
+        enum: [ ADMIN_PERSONAL, LIQUIDACIONES ]
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+  /{numEmpleado}:
+    uriParameters:
+      numEmpleado:
+        type: string
+        pattern: ^\d{1,50}$
+    get:
+      description: |
+        Acceso efectivo del empleado { numEmpleado, rol, permisos[] }. Sin registro activo
+        responde 200 con rol null y permisos []. Permisos posibles: REPORTS_READ,
+        TERMINATIONS_READ, GUIDELINES_WRITE, TERMINATION_GRANTS_WRITE.
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+    put:
+      description: Alta o actualización (upsert; reactiva status). 400 si rol / otorgadoPor no son válidos.
+      body:
+        application/json:
+          type: object
+          properties:
+            personId: { type: string, required: false }
+            nombrePersona: { type: string, required: false }
+            rol: { type: string, enum: [ ADMIN_PERSONAL, LIQUIDACIONES ] }
+            puedeVerBajas: { type: boolean, required: false, default: false }
+            otorgadoPor: { type: string }
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+    delete:
+      description: Baja lógica (status = false). 404 si no hay permiso activo.
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }
+
+/guidelines:
+  get:
+    description: PDF vigente de Lineamientos (application/pdf, Content-Disposition inline, ETag "<version>"). 404 si no existe.
+    responses:
+      200: { body: { application/pdf: { type: file } } }
+  put:
+    description: |
+      Sube una nueva versión (body binario application/pdf, 1 B..20 MiB, debe iniciar con %PDF-).
+      Headers: If-Match (versión vigente; omitir solo para la primera carga), x-actualizado-por
+      (num_empleado; lo pone bapi desde el token) y x-file-name (URL-encoded). 412 si la versión
+      no coincide. Responde la metadata.
+    body:
+      application/pdf: { type: file }
+    responses:
+      200: { body: { application/json: { type: GenericResponse } } }
+  /metadata:
+    get:
+      description: '{ existe, nombreArchivo, tamanoBytes, sha256, version, actualizadoPor, actualizadoEn } (existe=false si no hay documento).'
+      responses:
+        200: { body: { application/json: { type: GenericResponse } } }

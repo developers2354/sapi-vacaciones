@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - POST /api/v1/additional-days/log
+        Registra un log de asignación de días adicionales en PostgreSQL.
+
+        Body esperado:
+        {
+            "num_empleado"    : "300000000000101",
+            "num_gerente"     : "300000012345678",
+            "num_adicionales" : 10,
+            "idu_motivo"      : 1,                   ← id del catálogo (opcional, nullable)
+            "des_motivo"      : "Temporada",          ← nombre del catálogo (el cliente lo manda)
+            "des_otromotivo"  : "",                   ← comentario custom (solo si idu_motivo=4 "Otro")
+            "correlation_id"  : "mule-correlation-uuid"  ← idempotency key
+        }
+
+        Idempotencia:
+          ON CONFLICT (correlation_id) DO NOTHING
+          → Si el VM Queue reintenta con el mismo correlation_id,
+            el INSERT no duplica el registro. affectedRows=0 es éxito.
+
+        Usado por:
+          - BAPI post-additional-days-log.xml (proxy)
+          - XAPI retry-additional-days-log.xml (VM Queue consumer)
+    -->
+    <flow name="sapi-post-additional-days-log-flow" doc:id="sapi-vac-addlog-flow-001">
+
+        <!-- Deserializar el stream JSON ANTES de cualquier acceso a payload -->
+        <ee:transform doc:name="Deserialize and Save Payload" doc:id="sapi-vac-addlog-deserialize-001">
+            <ee:variables>
+                <ee:set-variable variableName="reqPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-addlog-log-001"
+            message="#['Executing | ' ++ flow.name ++ ' | num_empleado=' ++ (vars.reqPayload.num_empleado default '') ++ ' | correlation_id=' ++ (vars.reqPayload.correlation_id default 'N/A')]" />
+
+        <try doc:name="Try DB Insert" doc:id="sapi-vac-addlog-try-001">
+            <!--
+                ON CONFLICT (correlation_id) DO NOTHING:
+                Patrón Idempotent Consumer — reintentos de la VM Queue
+                no generan duplicados en el histórico del empleado.
+            -->
+            <db:insert doc:name="INSERT log_dias_adicionales (idempotente)" doc:id="sapi-vac-addlog-insert-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[
+INSERT INTO log_dias_adicionales
+    (num_empleado, num_gerente, num_adicionales, idu_motivo, des_motivo, des_otromotivo, correlation_id, dia_asignacion)
+VALUES
+    (:numEmpleado, :numGerente, :numAdicionales, :iduMotivo, :desMotivo, :desOtromotivo, :correlationId, (now() AT TIME ZONE 'America/Mexico_City')::date)
+ON CONFLICT DO NOTHING
+                ]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "numEmpleado"   : vars.reqPayload.num_empleado    default "",
+    "numGerente"    : vars.reqPayload.num_gerente     default "",
+    "numAdicionales": vars.reqPayload.num_adicionales default 0,
+    "iduMotivo"     : vars.reqPayload.idu_motivo      default null,
+    "desMotivo"     : vars.reqPayload.des_motivo      default "",
+    "desOtromotivo" : vars.reqPayload.des_otromotivo  default "",
+    "correlationId" : vars.reqPayload.correlation_id  default null
+}]]]></db:input-parameters>
+            </db:insert>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Database query error on log insert: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Paso 1: Capturar affectedRows del resultado del db:insert ANTES de cambiar el payload -->
+        <!-- Usar ee:transform con solo ee:variables para capturar affectedRows de forma segura -->
+        <ee:transform doc:name="Set affectedRows" doc:id="sapi-vac-addlog-setvar-001">
+            <ee:variables>
+                <ee:set-variable variableName="affectedRows"><![CDATA[%dw 2.0
+output application/java
+---
+payload.affectedRows default 0]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <!-- Paso 2: Transform del payload de respuesta (solo ee:message, sin ee:variables) -->
+        <ee:transform doc:name="Transform Response" doc:id="sapi-vac-addlog-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "success"       : true,
+    "affectedRows"  : vars.affectedRows default 0,
+    "correlation_id": vars.reqPayload.correlation_id default ""
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Logger usando vars.affectedRows (Java puro, sin ambigüedad de media type) -->
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-addlog-log-002"
+            message="#['Completed | ' ++ flow.name ++ ' | affectedRows=' ++ (vars.affectedRows as String)]" />
+    </flow>
+</mule>

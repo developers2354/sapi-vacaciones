@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:email="http://www.mulesoft.org/schema/mule/email"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+http://www.mulesoft.org/schema/mule/email http://www.mulesoft.org/schema/mule/email/current/mule-email.xsd">
+
+    <munit:config name="email-notifications-test-config" />
+
+    <munit:test name="vacation-approved-email-template-test" description="Renderiza asunto y cuerpo exactos de autorización.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="email:send" />
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Approved Event">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    eventId: "VACATION_APPROVED-100", eventType: "VACATION_APPROVED", absenceId: "100",
+                    recipient: {personId: "200", name: "Ana Pérez", email: "ana.perez@example.com"},
+                    vacation: {employeeName: "Ana Pérez", startDate: "25/09/2026", endDate: "26/09/2026", totalDays: "1.5"}
+                }]' />
+            </munit:set-event>
+            <flow-ref name="sapi-post-email-notification-flow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailPrepared.subject]" is="#[MunitTools::equalTo('Autorización de solicitud de vacaciones - Ana Pérez')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.body]" is="#[MunitTools::equalTo('Hola Ana Pérez,\n\nTu solicitud de vacaciones ha sido autorizada.\n\nLos detalles de tu solicitud son los siguientes:\nFecha de inicio: 25/09/2026\nFecha de término: 26/09/2026\nTotal de días: 1.5\n\nTe recordamos verificar que las fechas coincidan con lo solicitado. En caso de detectar alguna inconsistencia, favor de reportarlo a Mesa de Servicio.\n\nSaludos.')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.recipientEmail]" is="#[MunitTools::equalTo('colaborador@coppel.com')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.testRedirected]" is="#[MunitTools::equalTo(true)]" />
+            <munit-tools:assert-that expression="#[vars.httpStatus]" is="#[MunitTools::equalTo(202)]" />
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-rejected-email-template-default-comments-test" description="Usa el texto de comentarios por omisión al rechazar.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="email:send" />
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Rejected Event">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    eventId: "VACATION_REJECTED-101", eventType: "VACATION_REJECTED", absenceId: "101",
+                    recipient: {personId: "201", name: "Luis López", email: "luis.lopez@example.com"},
+                    vacation: {employeeName: "Luis López", startDate: "01/10/2026", endDate: "02/10/2026", totalDays: "2"}
+                }]' />
+            </munit:set-event>
+            <flow-ref name="sapi-post-email-notification-flow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailPrepared.subject]" is="#[MunitTools::equalTo('Rechazo de solicitud de vacaciones - Luis López')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.body]" is="#[MunitTools::equalTo('Hola Luis López,\n\nTu solicitud de vacaciones para el periodo de 01/10/2026 al 02/10/2026 no ha sido autorizada en esta ocasión.\n\nEl motivo de esta decisión es: Sin comentarios proporcionados.\n\nTe invitamos a ponerte en contacto con tu jefe directo o suplente para revisar los motivos y, en caso de ser necesario, acordar nuevas fechas.\n\nSaludos.')]" />
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-requested-email-template-test" description="Personaliza la nueva solicitud para el suplente o jefe.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="email:send" />
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Requested Event">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    eventId: "VACATION_REQUESTED-102", eventType: "VACATION_REQUESTED", absenceId: "102",
+                    recipient: {personId: "202", name: "Jefa Directa", email: "jefa.directa@example.com"},
+                    vacation: {employeeName: "Carlos Ruiz", startDate: "05/11/2026", endDate: "08/11/2026", totalDays: "4"}
+                }]' />
+            </munit:set-event>
+            <flow-ref name="sapi-post-email-notification-flow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailPrepared.subject]" is="#[MunitTools::equalTo('Nueva solicitud de vacaciones - Carlos Ruiz')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.body]" is="#[MunitTools::equalTo('Hola Jefa Directa,\n\nTe informamos que Carlos Ruiz ha registrado una nueva solicitud de vacaciones.\n\nA continuación, los detalles para tu revisión:\nColaborador: Carlos Ruiz\nFecha de inicio: 05/11/2026\nFecha de término: 08/11/2026\nTotal de días: 4\n\nTe invitamos a ingresar al sistema de vacaciones o Colaborapp para revisar y proceder con la autorización o rechazo de esta solicitud.\n\nSaludos.')]" />
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-cancelled-email-authorized-label-test" description="Usa autorizados cuando el estado previo era SCHEDULED.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="email:send" />
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Cancelled Event">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    eventId: "VACATION_CANCELLED-103", eventType: "VACATION_CANCELLED", absenceId: "103",
+                    recipient: {personId: "203", name: "Suplente Activo", email: "suplente.activo@example.com"},
+                    vacation: {employeeName: "María Soto", startDate: "10/12/2026", endDate: "11/12/2026", totalDays: "2", previousStatus: "SCHEDULED"}
+                }]' />
+            </munit:set-event>
+            <flow-ref name="sapi-post-email-notification-flow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailPrepared.subject]" is="#[MunitTools::equalTo('Cancelación de solicitud de vacaciones - María Soto')]" />
+            <munit-tools:assert-that expression="#[vars.emailPrepared.body]" is="#[MunitTools::equalTo('Hola Suplente Activo,\n\nTe informamos que María Soto ha cancelado su solicitud de vacaciones para el periodo de 10/12/2026 al 11/12/2026.\n\nDebido a esta cancelación, los días previamente autorizados han sido liberados automáticamente.\n\nNo se requiere ninguna acción adicional de tu parte por este movimiento.\n\nSaludos.')]" />
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="no-inbox-email-is-skipped-test" description="Excluye exactamente una letra, ocho dígitos y arroba.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="email:send" />
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set No Inbox Event">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    eventId: "VACATION_APPROVED-104", eventType: "VACATION_APPROVED", absenceId: "104",
+                    recipient: {personId: "204", name: "Cuenta Genérica", email: "b90146202@example.io"},
+                    vacation: {employeeName: "Cuenta Genérica", startDate: "01/01/2027", endDate: "01/01/2027", totalDays: "1"}
+                }]' />
+            </munit:set-event>
+            <flow-ref name="sapi-post-email-notification-flow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailPrepared.canSend]" is="#[MunitTools::equalTo(false)]" />
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SKIPPED')]" />
+            <munit-tools:verify-call processor="email:send" times="0" />
+        </munit:validation>
+    </munit:test>
+</mule>

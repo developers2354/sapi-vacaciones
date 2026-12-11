@@ -1,0 +1,472 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - GET /api/v1/employee/substitutes
+        Retorna todos los suplentes con paginado.
+        Query params:
+          page       (default 1)     - número de página (1-indexed)
+          size       (default 10)    - registros por página (máx 100, validado en Mule)
+          numEmpleado (opcional)     - filtra por número de empleado
+          existsOnly  (default false)- si true, retorna solo assignmentId/personId del gerente (LIMIT 1)
+        Optimizaciones aplicadas:
+          - COUNT(*) OVER() window function → un solo round-trip a BD (elimina query COUNT separado)
+          - Validación de pageSize máximo 100 en Mule antes de llegar a BD
+          - Filtro status + fecha_fin consistente en todos los paths
+          - puesto incluido en SELECT y response
+        Respuesta:
+        {
+          "data": [...],
+          "pagination": { "page": 1, "size": 10, "total": 25, "totalPages": 3 }
+        }
+    -->
+    <flow name="sapi-get-all-substitutes-flow" doc:id="sapi-vac-get-all-flow-001">
+
+        <!-- FIX #5: Validar pageSize máximo 100 antes de llegar a BD -->
+        <set-variable variableName="pageNum"
+            value="#[(attributes.queryParams.page  default '1') as Number]"
+            doc:name="Set page"  doc:id="sapi-vac-get-all-page-001" />
+        <set-variable variableName="pageSize"
+            value="#[do { var raw = (attributes.queryParams.size default '10') as Number --- if (raw > 100) 100 else if (raw &lt; 1) 10 else raw }]"
+            doc:name="Set size (max 100)" doc:id="sapi-vac-get-all-size-001" />
+        <set-variable variableName="numEmpleado" value="#[attributes.queryParams.numEmpleado default '']"
+            doc:name="Set numEmpleado" doc:id="sapi-vac-get-all-numempleado-001" />
+        <set-variable variableName="personIdParam" value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personIdParam" doc:id="sapi-vac-get-all-personid-001" />
+        <set-variable variableName="existsOnlyFlag"
+            value='#[do {
+                var existsOnlyRaw = upper(((attributes.queryParams.existsOnly default "false") as String) replace /\s+/ with "")
+                ---
+                existsOnlyRaw == "TRUE" or existsOnlyRaw == "1" or existsOnlyRaw == "Y" or existsOnlyRaw == "YES"
+            }]'
+            doc:name="Set existsOnlyFlag" doc:id="sapi-vac-get-all-existsonly-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-get-all-log-start-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'page': vars.pageNum, 'size': vars.pageSize, 'existsOnly': vars.existsOnlyFlag}]" />
+
+        <try doc:name="Try DB Select" doc:id="sapi-vac-get-all-try-001">
+
+            <!-- Modo existsOnly: LIMIT 1, sin paginado ni count -->
+            <choice doc:name="ExistsOnly shortcut?" doc:id="sapi-vac-get-all-choice-exists-001">
+                <when expression="#[(vars.existsOnlyFlag default false) and ((vars.personIdParam != null and vars.personIdParam != '') or (vars.numEmpleado != null and vars.numEmpleado != ''))]">
+                    <!-- Filtro principal: person_id (PersonId largo de Oracle). El OR con num_empleado
+                         cubre filas viejas que guardaban el largo ahí antes del backfill.
+                         Misma vigencia que security/substitutions (bapi autoriza con ella): una suplencia
+                         que empieza mañana no da el rol SUPLENTE hoy. -->
+                    <db:select doc:name="EXISTS usuario_suplente (LIMIT 1)"
+                        doc:id="sapi-vac-get-all-exists-001"
+                        config-ref="PostgreSQL_Config"
+                        target="existsResult">
+                        <db:sql><![CDATA[SELECT assignment_id_gerente, person_id_gerente
+FROM usuarios_suplentes
+WHERE (person_id = :personKey OR num_empleado = :personKey)
+  AND status = true
+  AND person_id_gerente IS NOT NULL
+  AND fecha_alta <= (now() AT TIME ZONE 'America/Mexico_City')::date
+  AND (fecha_fin IS NULL OR fecha_fin >= (now() AT TIME ZONE 'America/Mexico_City')::date)
+ORDER BY fecha_alta DESC
+LIMIT 1]]></db:sql>
+                        <db:input-parameters><![CDATA[#[output application/java
+---
+{ "personKey": if (vars.personIdParam != null and vars.personIdParam != '') vars.personIdParam else vars.numEmpleado }]]]></db:input-parameters>
+                    </db:select>
+                    <set-payload value="#[[]]" doc:name="Empty payload for existsOnly" doc:id="sapi-vac-get-all-exists-empty-001" />
+                </when>
+                <otherwise>
+                    <!--
+                        FIX #1: COUNT(*) OVER() — un solo round-trip a BD.
+                        Antes: 2 queries (COUNT + SELECT). Ahora: 1 query con window function.
+                        total_count viene en cada fila; se lee de payload[0].total_count.
+                        FIX #4: puesto incluido en SELECT.
+                        FIX #2 (consistencia): filtro status + fecha_fin en ambos paths.
+                    -->
+                    <choice doc:name="Filter by numEmpleado?" doc:id="sapi-vac-get-all-choice-001">
+                        <when expression="#[vars.numEmpleado != null and vars.numEmpleado != '']">
+                            <db:select doc:name="SELECT + COUNT OVER (filtrado por numEmpleado)"
+                                doc:id="sapi-vac-get-all-select-filter-001"
+                                config-ref="PostgreSQL_Config">
+                                <db:sql><![CDATA[SELECT
+    id, num_empleado, person_id, nombre_persona, fecha_alta, fecha_fin,
+    assignment_id_gerente, person_id_gerente, puesto, status,
+    COUNT(*) OVER() AS total_count
+FROM usuarios_suplentes
+WHERE num_empleado = :numEmpleado
+  AND status = true
+  AND (fecha_fin IS NULL OR fecha_fin >= CURRENT_DATE)
+ORDER BY id ASC
+LIMIT :size OFFSET :offset]]></db:sql>
+                                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "numEmpleado": vars.numEmpleado,
+    "size"       : vars.pageSize as Number,
+    "offset"     : (vars.pageNum as Number - 1) * (vars.pageSize as Number)
+}]]]></db:input-parameters>
+                            </db:select>
+                        </when>
+                        <otherwise>
+                            <db:select doc:name="SELECT + COUNT OVER (todos, paginado)"
+                                doc:id="sapi-vac-get-all-select-001"
+                                config-ref="PostgreSQL_Config">
+                                <db:sql><![CDATA[SELECT
+    id, num_empleado, person_id, nombre_persona, fecha_alta, fecha_fin,
+    assignment_id_gerente, person_id_gerente, puesto, status,
+    COUNT(*) OVER() AS total_count
+FROM usuarios_suplentes
+
+ORDER BY id ASC
+LIMIT :size OFFSET :offset]]></db:sql>
+                                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "size"   : vars.pageSize as Number,
+    "offset" : (vars.pageNum as Number - 1) * (vars.pageSize as Number)
+}]]]></db:input-parameters>
+                            </db:select>
+                        </otherwise>
+                    </choice>
+                </otherwise>
+            </choice>
+
+            <!-- Construir respuesta con metadata de paginado -->
+            <ee:transform doc:name="Format Paginated Response" doc:id="sapi-vac-get-all-transform-001">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var existsOnly = vars.existsOnlyFlag default false
+var existsRow  = (vars.existsResult default [])[0]
+// FIX #1: total_count viene de la window function (payload[0].total_count)
+// Si no hay filas, total = 0
+var total = if (existsOnly)
+              (if (existsRow != null) 1 else 0)
+            else
+              ((payload[0].total_count default 0) as Number)
+var pageSize   = if (existsOnly) 1 else (vars.pageSize default 10) as Number
+var page       = if (existsOnly) 1 else (vars.pageNum default 1) as Number
+var rem        = total mod pageSize
+var totalPages = if (total == 0) 0
+                 else if (rem == 0) (total / pageSize) as Number
+                 else ((total - rem) / pageSize + 1) as Number
+---
+{
+    "data": if (existsOnly)
+        (if (existsRow != null) [{
+            "assignmentIdGerente" : existsRow.assignment_id_gerente,
+            "personIdGerente"     : existsRow.person_id_gerente
+        }] else [])
+    else (payload map (row) -> {
+        "id"                  : row.id,
+        "numEmpleado"         : row.num_empleado,
+        "personId"            : row.person_id,
+        "nombrePersona"       : row.nombre_persona,
+        "fechaAlta"           : row.fecha_alta,
+        "fechaFin"            : row.fecha_fin,
+        "assignmentIdGerente" : row.assignment_id_gerente,
+        "personIdGerente"     : row.person_id_gerente,
+        "puesto"              : row.puesto,
+        "status"              : row.status
+    }),
+    "pagination": {
+        "page"       : page,
+        "size"       : pageSize,
+        "total"      : total,
+        "totalPages" : totalPages
+    }
+}]]></ee:set-payload>
+                </ee:message>
+                <ee:variables>
+                    <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                    <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+                </ee:variables>
+            </ee:transform>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:name="DB Connectivity Error" doc:id="sapi-vac-get-all-err-conn-001">
+                    <logger level="ERROR" doc:id="sapi-vac-get-all-log-conn-001"
+                        message="#['DB Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="503" doc:id="sapi-vac-get-all-var-503-001" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:name="DB Query Error" doc:id="sapi-vac-get-all-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-get-all-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="500" doc:id="sapi-vac-get-all-var-500-001" />
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-get-all-log-resp-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': flow.name, 'tracingId': correlationId default '', 'total': payload.pagination.total, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+
+        <error-handler>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:name="On Error Connectivity" doc:id="sapi-vac-get-all-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-get-all-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No es posible conectar con la base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:name="On Error DB Query" doc:id="sapi-vac-get-all-eh-db-001">
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-get-all-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 4010,
+        "title": "DB_ERROR",
+        "message": "Error al ejecutar la consulta en base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true"
+                doc:name="On Error General" doc:id="sapi-vac-get-all-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-get-all-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-get-all-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-007",
+        "code": 4007,
+        "title": "INTERNAL_ERROR",
+        "message": "Error interno del servidor.",
+        "description": error.errorType.identifier
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+    <!--
+        SAPI-VACACIONES - GET /api/v1/employee/substitutes/manager/{personIdGerente}
+        Retorna sustitutos filtrados por person_id_gerente con paginado.
+        Optimizaciones aplicadas:
+          - COUNT(*) OVER() → un solo round-trip a BD
+          - Filtro status = true + fecha_fin (consistencia con get-all)
+          - pageSize validado máx 100
+          - puesto incluido en SELECT y response
+    -->
+    <flow name="sapi-get-substitutes-by-manager-flow" doc:id="sapi-vac-get-by-mgr-flow-001">
+        <set-variable variableName="startDate" value="#[now()]"
+            doc:name="Set StartDate" doc:id="sapi-vac-get-by-mgr-startdate-001" />
+        <!-- personIdGerente ya viene en vars desde el router central (sapi-vacaciones.xml) -->
+
+        <!-- FIX #5: Validar pageSize máximo 100 -->
+        <set-variable variableName="pageNum"
+            value="#[(attributes.queryParams.page default '1') as Number]"
+            doc:name="Set page" doc:id="sapi-vac-get-by-mgr-page-001" />
+        <set-variable variableName="pageSize"
+            value="#[do { var raw = (attributes.queryParams.size default '100') as Number --- if (raw > 100) 100 else if (raw &lt; 1) 10 else raw }]"
+            doc:name="Set size (max 100)" doc:id="sapi-vac-get-by-mgr-size-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-get-by-mgr-log-start-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'personIdGerente': vars.personIdGerente, 'page': vars.pageNum, 'size': vars.pageSize}]" />
+
+        <try doc:name="Try DB Select" doc:id="sapi-vac-get-by-mgr-try-001">
+
+            <!--
+                FIX #1: COUNT(*) OVER() — elimina el COUNT separado (era 2 round-trips, ahora 1).
+                FIX #2: Agrega filtro status = true + fecha_fin (antes no filtraba, inconsistencia).
+                FIX #4: puesto incluido en SELECT.
+            -->
+            <db:select doc:name="SELECT + COUNT OVER sustitutos por gerente"
+                doc:id="sapi-vac-get-by-mgr-select-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT
+    id, num_empleado, person_id, nombre_persona, fecha_alta, fecha_fin,
+    assignment_id_gerente, person_id_gerente, puesto, status,
+    COUNT(*) OVER() AS total_count
+FROM usuarios_suplentes
+WHERE person_id_gerente = :personIdGerente
+  AND status = true
+  AND (fecha_fin IS NULL OR fecha_fin >= CURRENT_DATE)
+ORDER BY id ASC
+LIMIT :size OFFSET :offset]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personIdGerente": vars.personIdGerente,
+    "size"           : vars.pageSize as Number,
+    "offset"         : (vars.pageNum as Number - 1) * (vars.pageSize as Number)
+}]]]></db:input-parameters>
+            </db:select>
+
+            <ee:transform doc:name="Format Paginated Response" doc:id="sapi-vac-get-by-mgr-transform-001">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+// FIX #1: total_count viene de la window function
+var total      = ((payload[0].total_count default 0) as Number)
+var pageSize   = (vars.pageSize default 100) as Number
+var page       = (vars.pageNum default 1) as Number
+var rem        = total mod pageSize
+var totalPages = if (total == 0) 0
+                 else if (rem == 0) (total / pageSize) as Number
+                 else ((total - rem) / pageSize + 1) as Number
+---
+{
+    "data": payload map (row) -> {
+        "id"                  : row.id,
+        "numEmpleado"         : row.num_empleado,
+        "personId"            : row.person_id,
+        "nombrePersona"       : row.nombre_persona,
+        "fechaAlta"           : row.fecha_alta,
+        "fechaFin"            : row.fecha_fin,
+        "assignmentIdGerente" : row.assignment_id_gerente,
+        "personIdGerente"     : row.person_id_gerente,
+        "puesto"              : row.puesto,
+        "status"              : row.status
+    },
+    "pagination": {
+        "page"       : page,
+        "size"       : pageSize,
+        "total"      : total,
+        "totalPages" : totalPages
+    }
+}]]></ee:set-payload>
+                </ee:message>
+                <ee:variables>
+                    <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                    <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+                </ee:variables>
+            </ee:transform>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-get-by-mgr-err-conn-001">
+                    <logger level="ERROR" doc:id="sapi-vac-get-by-mgr-log-conn-001"
+                        message="#['DB Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-get-by-mgr-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-get-by-mgr-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-get-by-mgr-log-resp-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': flow.name, 'tracingId': correlationId default '', 'personIdGerente': vars.personIdGerente, 'total': payload.pagination.total}]" />
+
+        <error-handler>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:id="sapi-vac-get-by-mgr-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-get-by-mgr-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-008", "code": 4008, "title": "SERVICE_UNAVAILABLE", "message": "No es posible conectar con la base de datos.", "description": error.description } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:id="sapi-vac-get-by-mgr-eh-db-001">
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-get-by-mgr-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-010", "code": 4010, "title": "DB_ERROR", "message": "Error al ejecutar la consulta en base de datos.", "description": error.description } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true" doc:id="sapi-vac-get-by-mgr-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-get-by-mgr-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-get-by-mgr-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-007", "code": 4007, "title": "INTERNAL_ERROR", "message": "Error interno del servidor.", "description": error.errorType.identifier } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

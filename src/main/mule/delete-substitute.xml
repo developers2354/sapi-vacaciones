@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - DELETE /api/v1/employee/substitutes/{id}
+        Elimina un suplente por su ID primario.
+        Retorna 404 si no existe el registro.
+    -->
+    <flow name="sapi-delete-substitute-flow" doc:id="sapi-vac-delete-flow-001">
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-delete-log-start-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'id': vars.substituteId}]" />
+
+        <try doc:name="Try DB Delete" doc:id="sapi-vac-delete-try-001">
+            <db:delete doc:name="DELETE usuarios_suplentes"
+                doc:id="sapi-vac-delete-op-001"
+                config-ref="PostgreSQL_Config"
+                target="rowsAffected">
+                <db:sql><![CDATA[DELETE FROM usuarios_suplentes WHERE id = :id]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "id": vars.substituteId as Number }]]]></db:input-parameters>
+            </db:delete>
+
+            <!-- Validar si el registro existía. db:delete devuelve { affectedRows: N } (objeto),
+                 por eso se compara .affectedRows y no el objeto directo. -->
+            <choice doc:name="¿Filas afectadas?" doc:id="sapi-vac-delete-choice-001">
+                <when expression="#[((vars.rowsAffected.affectedRows default vars.rowsAffected) default 0) == 0]">
+                    <set-variable variableName="httpStatus" value="404" doc:id="sapi-vac-delete-var-404-001" />
+                    <raise-error type="APP:NOT_FOUND"
+                        description="#['No existe suplente con id: ' ++ (vars.substituteId default '')]" />
+                </when>
+                <otherwise>
+                    <ee:transform doc:name="Format Success Response" doc:id="sapi-vac-delete-transform-001">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status"  : "200",
+    "message" : "Suplente eliminado correctamente",
+    "data"    : { "id": vars.substituteId as Number }
+}]]></ee:set-payload>
+                        </ee:message>
+                        <ee:variables>
+                            <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                            <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                </otherwise>
+            </choice>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:name="DB Connectivity Error" doc:id="sapi-vac-delete-err-conn-001">
+                    <logger level="ERROR" doc:id="sapi-vac-delete-log-conn-001"
+                        message="#['DB Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="503" doc:id="sapi-vac-delete-var-503-001" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:name="DB Query Error" doc:id="sapi-vac-delete-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-delete-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="500" doc:id="sapi-vac-delete-var-500-001" />
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-delete-log-resp-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': flow.name, 'tracingId': correlationId default '', 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+
+        <error-handler>
+            <on-error-propagate type="APP:NOT_FOUND" doc:name="On Error Not Found" doc:id="sapi-vac-delete-eh-nf-001">
+                <logger level="ERROR" doc:id="sapi-vac-delete-eh-nf-log-001"
+                    message="#['Not Found | ' ++ flow.name ++ ' | id=' ++ (vars.substituteId default '') ++ ' | ' ++ error.description]" />
+                <ee:transform doc:name="Transform 404" doc:id="sapi-vac-delete-eh-nf-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-002",
+        "code": 4002,
+        "title": "NOT_FOUND",
+        "message": "Registro no encontrado.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:name="On Error Connectivity" doc:id="sapi-vac-delete-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-delete-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No es posible conectar con la base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:name="On Error DB Query" doc:id="sapi-vac-delete-eh-db-001">
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-delete-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 4010,
+        "title": "DB_ERROR",
+        "message": "Error al ejecutar la eliminación en base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true"
+                doc:name="On Error General" doc:id="sapi-vac-delete-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-delete-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-delete-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-007",
+        "code": 4007,
+        "title": "INTERNAL_ERROR",
+        "message": "Error interno del servidor.",
+        "description": error.errorType.identifier
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - Permisos del portal de administración (Fase 2)
+        Tabla: public.portal_permisos (sql/08_portal_permisos.sql)
+
+          GET    /api/v1/portal/permissions/{numEmpleado}  → acceso efectivo { numEmpleado, rol, permisos[] }
+                                                             (sin registro → rol null, permisos [], 200)
+          GET    /api/v1/portal/permissions?rol=           → registros activos (pantalla de administración)
+          PUT    /api/v1/portal/permissions/{numEmpleado}  → alta / actualización (upsert, reactiva status)
+                 Body: { personId, nombrePersona, rol, puedeVerBajas, otorgadoPor }
+          DELETE /api/v1/portal/permissions/{numEmpleado}  → baja lógica (status = false); 404 si no está activo
+
+        La matriz rol → permisos vive en dw/PortalPermissions.dwl.
+        Quién puede llamar a PUT/DELETE lo valida bapi (TERMINATION_GRANTS_WRITE); aquí solo datos.
+        Errores APP:* los traduce el error-handler de sapi-vacaciones-main.
+    -->
+
+    <!-- ── GET /portal/permissions/{numEmpleado} ── -->
+    <flow name="sapi-get-portal-permission-flow" doc:id="sapi-vac-perm-get-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-perm-get-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'numEmpleado': vars.portalNumEmpleado default ''}]" />
+        <flow-ref name="sapi-portal-validate-num-empleado-subflow" doc:name="Validate numEmpleado" doc:id="sapi-vac-perm-get-val-001" />
+        <flow-ref name="sapi-portal-select-permission-subflow" doc:name="Select Permission" doc:id="sapi-vac-perm-get-select-001" />
+        <ee:transform doc:name="Format Access" doc:id="sapi-vac-perm-get-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toAccess from dw::PortalPermissions
+output application/json
+---
+toAccess(vars.portalNumEmpleado, payload[0])]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-perm-get-ok-001" />
+    </flow>
+
+    <!-- ── GET /portal/permissions?rol= ── -->
+    <flow name="sapi-get-portal-permissions-list-flow" doc:id="sapi-vac-perm-list-flow-001">
+        <set-variable variableName="portalRol" value="#[upper(attributes.queryParams.rol default '')]" doc:name="Set portalRol" doc:id="sapi-vac-perm-list-rol-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-perm-list-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'rol': vars.portalRol}]" />
+        <choice doc:name="rol válido?" doc:id="sapi-vac-perm-list-choice-001">
+            <when expression="#[!isEmpty(vars.portalRol) and !(['ADMIN_PERSONAL', 'LIQUIDACIONES'] contains vars.portalRol)]">
+                <raise-error type="APP:VALIDATION_ERROR" description="rol debe ser ADMIN_PERSONAL o LIQUIDACIONES." />
+            </when>
+        </choice>
+        <try doc:name="Try DB Select List" doc:id="sapi-vac-perm-list-try-001">
+            <db:select doc:name="SELECT portal_permisos" doc:id="sapi-vac-perm-list-select-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT num_empleado, person_id, nombre_persona, rol, puede_ver_bajas, status, otorgado_por, fecha_alta, updated_at
+FROM portal_permisos
+WHERE status = true
+  AND (:rol = '' OR rol = :rol)
+ORDER BY rol, nombre_persona]]></db:sql>
+                <db:input-parameters><![CDATA[#[{ "rol": vars.portalRol }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-perm-list-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-perm-list-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Format List" doc:id="sapi-vac-perm-list-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toPermission from dw::PortalPermissions
+output application/json
+---
+payload map toPermission($)]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-perm-list-ok-001" />
+    </flow>
+
+    <!-- ── PUT /portal/permissions/{numEmpleado} ── -->
+    <flow name="sapi-put-portal-permission-flow" doc:id="sapi-vac-perm-put-flow-001">
+        <set-variable variableName="requestPayload" value="#[payload default {}]" doc:name="Save Request Payload" doc:id="sapi-vac-perm-put-payload-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-perm-put-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'numEmpleado': vars.portalNumEmpleado default '', 'rol': (vars.requestPayload.rol default '') as String, 'otorgadoPor': (vars.requestPayload.otorgadoPor default '') as String}]" />
+        <flow-ref name="sapi-portal-validate-num-empleado-subflow" doc:name="Validate numEmpleado" doc:id="sapi-vac-perm-put-val-001" />
+
+        <ee:transform doc:name="Validate Body" doc:id="sapi-vac-perm-put-valbody-001">
+            <ee:variables>
+                <ee:set-variable variableName="portalBodyError"><![CDATA[%dw 2.0
+import ROLES from dw::PortalPermissions
+output application/java
+var b = vars.requestPayload
+var rol = upper((b.rol default "") as String)
+var bajas = b.puedeVerBajas
+var otorgadoPor = trim((b.otorgadoPor default "") as String)
+---
+if (!(b is Object)) "El body debe ser un objeto JSON."
+else if (!(ROLES contains rol)) "rol debe ser ADMIN_PERSONAL o LIQUIDACIONES."
+else if (bajas != null and !(bajas is Boolean)) "puedeVerBajas debe ser true o false."
+else if (isEmpty(otorgadoPor)) "otorgadoPor es obligatorio."
+else null]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="Body válido?" doc:id="sapi-vac-perm-put-choice-001">
+            <when expression="#[vars.portalBodyError != null]">
+                <raise-error type="APP:VALIDATION_ERROR" description="#[vars.portalBodyError]" />
+            </when>
+        </choice>
+
+        <try doc:name="Try DB Upsert" doc:id="sapi-vac-perm-put-try-001">
+            <db:insert doc:name="UPSERT portal_permisos" doc:id="sapi-vac-perm-put-insert-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[INSERT INTO portal_permisos
+    (num_empleado, person_id, nombre_persona, rol, puede_ver_bajas, status, otorgado_por)
+VALUES
+    (:numEmpleado, :personId, :nombrePersona, :rol, :puedeVerBajas, true, :otorgadoPor)
+ON CONFLICT (num_empleado) DO UPDATE
+   SET person_id       = COALESCE(EXCLUDED.person_id, portal_permisos.person_id),
+       nombre_persona  = COALESCE(EXCLUDED.nombre_persona, portal_permisos.nombre_persona),
+       rol             = EXCLUDED.rol,
+       puede_ver_bajas = EXCLUDED.puede_ver_bajas,
+       status          = true,
+       otorgado_por    = EXCLUDED.otorgado_por]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+var b = vars.requestPayload
+fun opt(v) = if (isEmpty(trim((v default "") as String))) null else trim(v as String)
+---
+{
+    "numEmpleado"   : vars.portalNumEmpleado,
+    "personId"      : opt(b.personId),
+    "nombrePersona" : opt(b.nombrePersona),
+    "rol"           : upper(b.rol as String),
+    "puedeVerBajas" : (b.puedeVerBajas default false) as Boolean,
+    "otorgadoPor"   : trim(b.otorgadoPor as String)
+}]]]></db:input-parameters>
+            </db:insert>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-perm-put-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-perm-put-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-perm-put-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <flow-ref name="sapi-portal-select-permission-subflow" doc:name="Select Saved" doc:id="sapi-vac-perm-put-select-001" />
+        <ee:transform doc:name="Format Saved" doc:id="sapi-vac-perm-put-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toPermission from dw::PortalPermissions
+output application/json
+---
+toPermission(payload[0])]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-perm-put-ok-001" />
+    </flow>
+
+    <!-- ── DELETE /portal/permissions/{numEmpleado} (baja lógica) ── -->
+    <flow name="sapi-delete-portal-permission-flow" doc:id="sapi-vac-perm-del-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-perm-del-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'numEmpleado': vars.portalNumEmpleado default ''}]" />
+        <flow-ref name="sapi-portal-validate-num-empleado-subflow" doc:name="Validate numEmpleado" doc:id="sapi-vac-perm-del-val-001" />
+        <try doc:name="Try DB Update" doc:id="sapi-vac-perm-del-try-001">
+            <db:update doc:name="UPDATE status=false" doc:id="sapi-vac-perm-del-update-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[UPDATE portal_permisos
+   SET status = false
+ WHERE num_empleado = :numEmpleado
+   AND status = true]]></db:sql>
+                <db:input-parameters><![CDATA[#[{ "numEmpleado": vars.portalNumEmpleado }]]]></db:input-parameters>
+            </db:update>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-perm-del-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-perm-del-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Se desactivó?" doc:id="sapi-vac-perm-del-choice-001">
+            <when expression="#[(payload.affectedRows default 0) == 0]">
+                <raise-error type="APP:NOT_FOUND" description="#['No existe permiso activo para el empleado ' ++ vars.portalNumEmpleado]" />
+            </when>
+        </choice>
+        <ee:transform doc:name="Format Deleted" doc:id="sapi-vac-perm-del-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ numEmpleado: vars.portalNumEmpleado, status: false, permisos: [] }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-perm-del-ok-001" />
+    </flow>
+
+    <!-- ── Sub-flows compartidos ── -->
+
+    <sub-flow name="sapi-portal-validate-num-empleado-subflow" doc:id="sapi-vac-perm-val-subflow-001">
+        <choice doc:name="numEmpleado numérico?" doc:id="sapi-vac-perm-val-choice-001">
+            <when expression="#[!((vars.portalNumEmpleado default '') matches /^\d{1,50}$/)]">
+                <raise-error type="APP:VALIDATION_ERROR" description="numEmpleado debe ser numérico." />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- Entrada: vars.portalNumEmpleado · Salida: payload = filas (0 o 1) -->
+    <sub-flow name="sapi-portal-select-permission-subflow" doc:id="sapi-vac-perm-select-subflow-001">
+        <try doc:name="Try DB Select" doc:id="sapi-vac-perm-select-try-001">
+            <db:select doc:name="SELECT por numEmpleado" doc:id="sapi-vac-perm-select-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT num_empleado, person_id, nombre_persona, rol, puede_ver_bajas, status, otorgado_por, fecha_alta, updated_at
+FROM portal_permisos
+WHERE num_empleado = :numEmpleado
+LIMIT 1]]></db:sql>
+                <db:input-parameters><![CDATA[#[{ "numEmpleado": vars.portalNumEmpleado }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-perm-select-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-perm-select-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <sub-flow name="sapi-portal-ok-headers-subflow" doc:id="sapi-vac-perm-ok-subflow-001">
+        <set-variable variableName="httpStatus" value="200" doc:name="Set httpStatus" doc:id="sapi-vac-perm-ok-status-001" />
+        <set-variable variableName="outboundHeaders" doc:name="Set outboundHeaders" doc:id="sapi-vac-perm-ok-headers-001"
+            value='#[{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]' />
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-perm-ok-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': 'portal-permissions', 'tracingId': correlationId default '', 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+    </sub-flow>
+
+</mule>

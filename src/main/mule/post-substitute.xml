@@ -1,0 +1,318 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - POST /api/v1/employee/substitutes
+        Guarda un suplente en la tabla usuarios_suplentes de PostgreSQL.
+        Body:
+        {
+          "numEmpleado":         "90000002",          // PersonNumber (corto)
+          "personId":            "300000000000105",   // PersonId Oracle (largo) — OBLIGATORIO
+          "nombrePersona":       "Juan Pérez García",
+          "fechaAlta":           "2026-03-19",
+          "fechaFin":            null,
+          "assignmentIdGerente": "300004002547711",
+          "personIdGerente":     "300000000000103"
+        }
+    -->
+    <flow name="sapi-post-substitute-flow" doc:id="sapi-vac-post-sub-flow-001">
+        <set-variable variableName="requestPayload" value="#[payload]"
+            doc:name="Save Request Payload" doc:id="sapi-vac-post-sub-payload-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-post-sub-log-start-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'numEmpleado': (vars.requestPayload.numEmpleado default '') as String}]" />
+
+        <!-- personId (largo de Oracle) obligatorio: el candado anti-duplicados filtra por él -->
+        <choice doc:name="personId obligatorio?" doc:id="sapi-vac-post-sub-choice-pid-001">
+            <when expression="#[isEmpty((vars.requestPayload.personId default '') as String)]">
+                <logger level="WARN" doc:id="sapi-vac-post-sub-log-pid-001"
+                    message='#[output application/java --- "400 | " ++ flow.name ++ " | falta personId en el body (numEmpleado=" ++ ((vars.requestPayload.numEmpleado default "") as String) ++ ")"]' />
+                <raise-error type="APP:VALIDATION_ERROR"
+                    description="El campo 'personId' (PersonId de Oracle HCM) es obligatorio; tómalo de la respuesta de /workers/search." />
+            </when>
+        </choice>
+
+        <!-- Verificar si el suplente ya existe y está activo para este gerente -->
+        <try doc:name="Try DB Check Duplicate" doc:id="sapi-vac-post-sub-try-check-001">
+            <db:select doc:name="SELECT Check Duplicate"
+                doc:id="sapi-vac-post-sub-check-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT COUNT(*) AS total
+FROM usuarios_suplentes
+WHERE person_id = :personId
+  AND person_id_gerente = :personIdGerente
+  AND status = true
+  AND (fecha_fin IS NULL OR fecha_fin >= (now() AT TIME ZONE 'America/Mexico_City')::date)]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId"        : vars.requestPayload.personId,
+    "personIdGerente" : vars.requestPayload.personIdGerente default null
+}]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-post-sub-err-conn-check-001">
+                    <logger level="ERROR" doc:id="sapi-vac-post-sub-log-conn-check-001"
+                        message="#['DB Connectivity Error (check duplicate) | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Si ya existe un suplente activo con el mismo numEmpleado y gerente → 409 -->
+        <choice doc:name="Check if Duplicate" doc:id="sapi-vac-post-sub-choice-dup-001">
+            <when expression="#[(payload[0].total default 0) as Number > 0]">
+                <logger level="WARN" doc:id="sapi-vac-post-sub-log-dup-001"
+                    message='#[%dw 2.0 output application/java --- "DUPLICATE SUBSTITUTE | " ++ flow.name ++ " | numEmpleado=" ++ (vars.requestPayload.numEmpleado default "") ++ " | personIdGerente=" ++ (vars.requestPayload.personIdGerente default "")]' />
+                <raise-error type="APP:DUPLICATE_SUBSTITUTE"
+                    description="#['El empleado ' ++ (vars.requestPayload.numEmpleado default '') ++ ' ya está registrado como suplente activo para este gerente.']" />
+            </when>
+            <otherwise>
+                <logger level="DEBUG" doc:id="sapi-vac-post-sub-log-no-dup-001"
+                    message='#["No duplicate found | " ++ flow.name ++ " | proceeding with INSERT"]' />
+            </otherwise>
+        </choice>
+
+        <try doc:name="Try DB Insert" doc:id="sapi-vac-post-sub-try-001">
+            <db:insert doc:name="INSERT usuarios_suplentes"
+                doc:id="sapi-vac-post-sub-insert-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[INSERT INTO usuarios_suplentes
+                    (num_empleado, person_id, nombre_persona, fecha_alta, fecha_fin, assignment_id_gerente, person_id_gerente, puesto, status)
+                VALUES
+                    (:numEmpleado, :personId, :nombrePersona, :fechaAlta::DATE, :fechaFin::DATE, :assignmentIdGerente, :personIdGerente, :puesto, true)]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "numEmpleado"         : vars.requestPayload.numEmpleado,
+    "personId"            : vars.requestPayload.personId,
+    "nombrePersona"       : vars.requestPayload.nombrePersona,
+    "fechaAlta"           : vars.requestPayload.fechaAlta,
+    "fechaFin"            : vars.requestPayload.fechaFin,
+    "assignmentIdGerente" : vars.requestPayload.assignmentIdGerente default null,
+    "personIdGerente"     : vars.requestPayload.personIdGerente default null,
+    "puesto"              : vars.requestPayload.puesto default null
+}]]]></db:input-parameters>
+            </db:insert>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:name="DB Connectivity Error" doc:id="sapi-vac-post-sub-err-conn-001">
+                    <logger level="ERROR" doc:id="sapi-vac-post-sub-log-conn-001"
+                        message="#['DB Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="503" doc:id="sapi-vac-post-sub-var-503-001" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:name="DB Query Error" doc:id="sapi-vac-post-sub-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-post-sub-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <set-variable variableName="httpStatus" value="409" doc:id="sapi-vac-post-sub-var-409-001" />
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Success Response" doc:id="sapi-vac-post-sub-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status"  : "201",
+    "message" : "Suplente registrado correctamente",
+    "data"    : {
+        "numEmpleado"         : vars.requestPayload.numEmpleado,
+        "personId"            : vars.requestPayload.personId,
+        "nombrePersona"       : vars.requestPayload.nombrePersona,
+        "assignmentIdGerente" : vars.requestPayload.assignmentIdGerente,
+        "personIdGerente"     : vars.requestPayload.personIdGerente,
+        "puesto"              : vars.requestPayload.puesto default null
+    }
+}]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[201]]></ee:set-variable>
+                <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-post-sub-log-resp-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': flow.name, 'tracingId': correlationId default '', 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+
+        <error-handler>
+            <on-error-propagate type="APP:VALIDATION_ERROR" doc:name="On Error Validation" doc:id="sapi-vac-post-sub-eh-val-001">
+                <ee:transform doc:name="Transform 400 Validation" doc:id="sapi-vac-post-sub-eh-val-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-012",
+        "code": 4012,
+        "title": "VALIDATION_ERROR",
+        "message": "El body de la solicitud es inválido.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[400]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <!-- Falta personId u otro dato obligatorio: 400 (antes caia en el general como 500) -->
+            <on-error-propagate type="APP:VALIDATION_ERROR" doc:name="On Error Validation" doc:id="sapi-vac-post-sub-eh-val-001">
+                <ee:transform doc:name="Transform 400 Validation" doc:id="sapi-vac-post-sub-eh-val-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-001",
+        "code": 4001,
+        "title": "BAD_REQUEST",
+        "message": "Faltan campos requeridos o contienen valores inválidos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[400]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DUPLICATE_SUBSTITUTE" doc:name="On Error Duplicate" doc:id="sapi-vac-post-sub-eh-dup-001">
+                <ee:transform doc:name="Transform 409 Duplicate" doc:id="sapi-vac-post-sub-eh-dup-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-011",
+        "code": 4011,
+        "title": "DUPLICATE_SUBSTITUTE",
+        "message": "El suplente ya se encuentra registrado para este gerente.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:name="On Error Connectivity" doc:id="sapi-vac-post-sub-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-post-sub-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No es posible conectar con la base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:name="On Error DB Query" doc:id="sapi-vac-post-sub-eh-db-001">
+                <ee:transform doc:name="Transform 409" doc:id="sapi-vac-post-sub-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 4010,
+        "title": "DB_ERROR",
+        "message": "Error al ejecutar la operación en base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true"
+                doc:name="On Error General" doc:id="sapi-vac-post-sub-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-post-sub-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-post-sub-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-007",
+        "code": 4007,
+        "title": "INTERNAL_ERROR",
+        "message": "Error interno del servidor.",
+        "description": error.errorType.identifier
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

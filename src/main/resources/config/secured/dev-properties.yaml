@@ -1,0 +1,17 @@
+api:
+  id: "20645424"
+
+# Las credenciales de SMTP (smtp.*) y de Firebase NO van aqui: son propiedades seguras de Runtime Manager (ver README)
+smtp:
+  host: "email-smtp.us-west-1.amazonaws.com"
+  port: "587"
+  from: "administraciondebeneficios@coppel.com"
+  # Desvío temporal para pruebas: no entrega correos a los destinatarios reales.
+  testRecipient: ""
+
+# PostgreSQL - Tabla usuarios_suplentes
+# Las credenciales de PostgreSQL (db.*) NO van aqui: son propiedades seguras de Runtime Manager (ver README)
+db:
+  host: "10.205.201.179"
+  name: "Vacaciones-user"
+

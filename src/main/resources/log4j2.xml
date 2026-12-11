@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN" monitorInterval="30">
+    <Appenders>
+        <Console name="Console" target="SYSTEM_OUT">
+            <PatternLayout pattern="%-5p %d [%t] [processor: %X{processorPath}; event: %X{correlationId}] %c: %m%n" />
+        </Console>
+    </Appenders>
+    <Loggers>
+        <!-- Nivel del proyecto -->
+        <AsyncLogger name="org.mule.runtime.core.internal.processor.LoggerMessageProcessor" level="INFO" />
+
+        <!-- Mule framework -->
+        <AsyncLogger name="org.mule"                  level="INFO" />
+        <AsyncLogger name="com.mulesoft"              level="INFO" />
+        <AsyncLogger name="org.mule.api"              level="WARN" />
+
+        <!-- DB connector - activar DEBUG sólo para diagnóstico -->
+        <AsyncLogger name="org.mule.extension.db"     level="INFO" />
+
+        <!-- HTTP connector -->
+        <AsyncLogger name="org.mule.extension.http"   level="WARN" />
+
+        <Root level="WARN">
+            <AppenderRef ref="Console" />
+        </Root>
+    </Loggers>
+</Configuration>

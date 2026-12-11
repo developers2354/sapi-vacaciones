@@ -1,0 +1,25 @@
+http:
+  port: "8082"
+  private.port: "8091"
+  downstream.protocol: "HTTPS"
+
+
+tls:
+  keystorePath: "keystore.jks"
+  type: "JKS"
+  alias: ""
+'secure::tls':
+  password: ""
+  keyPassword: ""
+
+# Envío de notificaciones hacia afuera. Por ahora DESACTIVADO (petición del usuario, 2026-11-21).
+#   email.enabled → "true" para mandar correos (SMTP) de aprobación/rechazo/solicitud/cancelación
+#   push.enabled  → "true" para mandar push (Firebase) a los dispositivos
+# Las notificaciones internas (tabla notifications_pendientes, campanita del portal) se siguen guardando.
+notifications:
+  email:
+    enabled: "false"
+    # Solo se envía a estos dominios (separados por coma).
+    allowedDomains: "coppel.com,bancoppel.com,bancoppel.io,afore.com,afore.io"
+  push:
+    enabled: "false"

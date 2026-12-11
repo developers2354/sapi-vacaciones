@@ -1,0 +1,159 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "SAPI Vacaciones v2",
+    "version": "v1",
+    "description": "SPEC COMPANION (documentacion). sapi-vacaciones NO usa APIKit: enruta por choice (regex de requestPath) en sapi-vacaciones.xml + listeners propios en vacation-jobs.xml, notifications.xml y email-notifications.xml. Este OAS documenta los endpoints reales y NO se cablea a ningun router."
+  },
+  "servers": [
+    { "url": "http://localhost:8094/api/v1", "description": "Ejecución local" },
+    { "url": "https://{host}/api/v1", "description": "Ambiente desplegado", "variables": { "host": { "default": "sapi-vacaciones.example" } } }
+  ],
+  "tags": [ { "name": "Substitutes" }, { "name": "AdditionalDays" }, { "name": "VacationJobs" }, { "name": "Notifications" }, { "name": "EmailNotifications", "description": "Canal interno SMTP asíncrono, sin outbox ni reintentos." }, { "name": "Devices" }, { "name": "Catalog" } ],
+  "paths": {
+    "/catalog/reasons": {
+      "get": { "operationId": "getCatalogReasons", "tags": ["Catalog"], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/employee/substitutes": {
+      "get": { "operationId": "getAllSubstitutes", "tags": ["Substitutes"], "parameters": [ { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1, "minimum": 1 } }, { "name": "size", "in": "query", "schema": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 } }, { "name": "numEmpleado", "in": "query", "schema": { "type": "string" } }, { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "existsOnly", "in": "query", "schema": { "type": "boolean", "default": false } } ], "responses": { "200": { "description": "Lista paginada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubstitutePage" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } },
+      "post": { "operationId": "postSubstitute", "tags": ["Substitutes"], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubstituteRequest" } } } }, "responses": { "201": { "description": "Suplente creado", "content": { "application/json": { "schema": { "type": "object" } } } }, "400": { "$ref": "#/components/responses/ValidationError" }, "409": { "$ref": "#/components/responses/Conflict" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/employee/substitutes/{id}": {
+      "get": { "operationId": "getSubstituteById", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } },
+      "patch": { "operationId": "patchSubstitute", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubstitutePatch" } } } }, "responses": { "200": { "description": "Actualizado", "content": { "application/json": { "schema": { "type": "object" } } } }, "400": { "$ref": "#/components/responses/ValidationError" }, "404": { "$ref": "#/components/responses/NotFound" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } },
+      "delete": { "operationId": "deleteSubstitute", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/employee/substitutes/manager/{personIdGerente}": {
+      "get": { "operationId": "getSubstitutesByManager", "tags": ["Substitutes"], "parameters": [ { "name": "personIdGerente", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1, "minimum": 1 } }, { "name": "size", "in": "query", "schema": { "type": "integer", "default": 100, "minimum": 1, "maximum": 100 } } ], "responses": { "200": { "description": "Lista paginada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubstitutePage" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/additional-days/today": {
+      "get": { "operationId": "getAdditionalDaysToday", "tags": ["AdditionalDays"], "summary": "Guard 1/día: ¿ya hubo asignación HOY (día MX) para esta persona?", "parameters": [ { "name": "numEmpleado", "in": "query", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "Envelope con allowed, count y ultima_asignacion", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysTodayEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/additional-days/history/{personId}": {
+      "get": { "operationId": "getAdditionalDaysHistory", "tags": ["AdditionalDays"], "parameters": [ { "name": "personId", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "year", "in": "query", "schema": { "type": "integer", "minimum": 2000 } } ], "responses": { "200": { "description": "Totales e histórico anual", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysHistory" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/additional-days/log": {
+      "post": { "operationId": "postAdditionalDaysLog", "tags": ["AdditionalDays"], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysLogRequest" } } } }, "responses": { "200": { "description": "Insert idempotente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysWriteResult" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/additional-days/outbox": {
+      "post": { "operationId": "postAdditionalDaysOutbox", "tags": ["AdditionalDays"], "summary": "Outbox/DLQ para reintentar log", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysLogRequest" } } } }, "responses": { "200": { "description": "Evento PENDING idempotente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysWriteResult" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/vacation-jobs": {
+      "post": { "operationId": "postVacationJob", "tags": ["VacationJobs"], "summary": "Registrar job (status PROCESSING)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobCreate" } } } }, "responses": { "201": { "description": "Job creado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/vacation-jobs/{jobId}": {
+      "get": { "operationId": "getVacationJob", "tags": ["VacationJobs"], "summary": "Polling de estado del job", "parameters": [ { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "PROCESSING, SUCCESS o FAILED", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobEnvelope" } } } }, "404": { "$ref": "#/components/responses/NotFound" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" } } },
+      "patch": { "operationId": "patchVacationJob", "tags": ["VacationJobs"], "summary": "Actualizar estado (SUCCESS|FAILED)", "parameters": [ { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } } ], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobUpdate" } } } }, "responses": { "200": { "description": "Job actualizado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } }
+    },
+    "/vacation-authorizers": {
+      "get": {
+        "operationId": "getVacationAuthorizers",
+        "tags": ["VacationJobs"],
+        "summary": "Último autorizador por ausencia",
+        "parameters": [ { "name": "employeePersonId", "in": "query", "required": true, "schema": { "type": "string" } } ],
+        "responses": { "200": { "description": "Arreglo de absenceId, autorizo, action y status; fail-soft devuelve arreglo vacío", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthorizersEnvelope" } } } } }
+      }
+    },
+    "/notifications": {
+      "post": { "operationId": "postNotification", "tags": ["Notifications"], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/NotificationCreate" } } } }, "responses": { "201": { "description": "Notificación creada; push asíncrono", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GenericEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "500": { "$ref": "#/components/responses/DatabaseError" } } },
+      "get": { "operationId": "getNotifications", "tags": ["Notifications"], "parameters": [ { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "Hasta 50 notificaciones no leídas", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GenericEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" } } }
+    },
+    "/notifications/read": {
+      "patch": { "operationId": "patchNotificationsRead", "tags": ["Notifications"], "parameters": [ { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "Cantidad marcada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GenericEnvelope" } } } }, "503": { "$ref": "#/components/responses/ServiceUnavailable" } } }
+    },
+    "/email-notifications": {
+      "post": {
+        "operationId": "postEmailNotification",
+        "tags": ["EmailNotifications"],
+        "summary": "Aceptar una notificación SMTP de vacaciones",
+        "description": "Endpoint interno fire-and-forget. SMTP corre en async; no crea outbox ni reintenta. Correos inválidos o que coinciden con ^[A-Za-z][0-9]{8}@ se omiten sin afectar PostgreSQL ni push.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/EmailNotificationRequest" },
+              "examples": {
+                "approved": {
+                  "value": {
+                    "eventId": "VACATION_APPROVED-300004892006607",
+                    "eventType": "VACATION_APPROVED",
+                    "absenceId": "300004892006607",
+                    "recipient": { "personId": "300000000000101", "name": "Colaborador Ejemplo", "email": "colaborador@example.com" },
+                    "vacation": { "employeeName": "Colaborador Ejemplo", "startDate": "25/09/2026", "endDate": "26/09/2026", "totalDays": "1", "comments": "Comentario del jefe directo", "previousStatus": "SCHEDULED" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "ACCEPTED o SKIPPED", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailNotificationAccepted" } } } },
+          "400": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/devices": {
+      "post": {
+        "operationId": "postDevice",
+        "tags": ["Devices"],
+        "summary": "Registrar o reemplazar token Firebase",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeviceRequest" } } } },
+        "responses": { "200": { "description": "Dispositivo registrado", "content": { "application/json": { "schema": { "type": "object", "properties": { "status": { "type": "string" }, "message": { "type": "string" } } } } } }, "500": { "$ref": "#/components/responses/DatabaseError" } }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "ValidationError": { "description": "Body o parámetros inválidos", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Registro o job no encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Conflict": { "description": "Duplicado o conflicto de persistencia", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServiceUnavailable": { "description": "PostgreSQL no disponible", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "DatabaseError": { "description": "Error SQL o interno", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "GenericEnvelope": { "type": "object", "properties": { "data": { "type": "object" }, "meta": { "type": "object" } } },
+      "ErrorResponse": { "type": "object", "properties": { "error": { "type": "object", "properties": { "id": { "type": "string" }, "code": { "type": "integer" }, "title": { "type": "string" }, "message": { "type": "string" }, "description": { "type": "string" } } } } },
+      "SubstituteRequest": { "type": "object", "required": ["numEmpleado", "personId", "nombrePersona", "fechaAlta"], "properties": { "numEmpleado": { "type": "string" }, "personId": { "type": "string" }, "nombrePersona": { "type": "string" }, "fechaAlta": { "type": "string", "format": "date" }, "fechaFin": { "type": "string", "format": "date", "nullable": true }, "puesto": { "type": "string" }, "assignmentIdGerente": { "type": "string" }, "personIdGerente": { "type": "string" } } },
+      "SubstitutePatch": { "type": "object", "properties": { "fecha_fin": { "type": "string", "format": "date", "nullable": true }, "status": { "type": "boolean" } }, "minProperties": 1 },
+      "SubstitutePage": { "type": "object", "properties": { "data": { "type": "array", "items": { "type": "object" } }, "pagination": { "type": "object", "properties": { "page": { "type": "integer" }, "size": { "type": "integer" }, "total": { "type": "integer" }, "totalPages": { "type": "integer" } } } } },
+      "AdditionalDaysTodayEnvelope": { "type": "object", "properties": { "data": { "type": "object", "properties": { "response": { "type": "object", "properties": { "allowed": { "type": "boolean" }, "count": { "type": "integer" }, "ultima_asignacion": { "type": "string", "nullable": true } } } } }, "meta": { "type": "object" } } },
+      "AdditionalDaysHistory": { "type": "object", "properties": { "num_adicionalesagregadas": { "type": "number" }, "anio": { "type": "integer" }, "num_asignaciones": { "type": "integer" }, "ultima_asignacion": { "type": "string", "nullable": true }, "historico": { "type": "array", "items": { "type": "object" }, "maxItems": 200 } } },
+      "AdditionalDaysLogRequest": { "type": "object", "required": ["num_empleado", "num_gerente", "num_adicionales", "correlation_id"], "properties": { "num_empleado": { "type": "string" }, "num_gerente": { "type": "string" }, "num_adicionales": { "type": "number" }, "idu_motivo": { "type": "integer", "nullable": true }, "des_motivo": { "type": "string" }, "des_otromotivo": { "type": "string" }, "plan_name": { "type": "string" }, "assignment_id": { "type": "string" }, "correlation_id": { "type": "string" } } },
+      "AdditionalDaysWriteResult": { "type": "object", "properties": { "success": { "type": "boolean" }, "affectedRows": { "type": "integer" }, "correlation_id": { "type": "string" }, "status": { "type": "string", "nullable": true } } },
+      "VacationJobCreate": { "type": "object", "required": ["jobId", "absenceId", "personId", "action"], "properties": { "jobId": { "type": "string" }, "absenceId": { "type": "string" }, "personId": { "type": "string" }, "employeePersonId": { "type": "string", "nullable": true }, "action": { "type": "string", "enum": ["APPROVE", "REJECT"] }, "autorizo": { "type": "string", "nullable": true } } },
+      "VacationJobUpdate": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string", "enum": ["SUCCESS", "FAILED"] }, "message": { "type": "string" }, "errorDetail": { "type": "string", "nullable": true } } },
+      "VacationJobEnvelope": { "type": "object", "properties": { "data": { "type": "object", "properties": { "jobId": { "type": "string" }, "absenceId": { "type": "string" }, "personId": { "type": "string" }, "action": { "type": "string" }, "status": { "type": "string", "enum": ["PROCESSING", "SUCCESS", "FAILED", "NOT_FOUND"] }, "message": { "type": "string" }, "errorDetail": { "type": "string", "nullable": true }, "createdAt": { "type": "string" }, "updatedAt": { "type": "string" } } }, "meta": { "type": "object" } } },
+      "AuthorizersEnvelope": { "type": "object", "properties": { "data": { "type": "object", "properties": { "response": { "type": "array", "items": { "type": "object", "properties": { "absenceId": { "type": "string" }, "autorizo": { "type": "string" }, "action": { "type": "string" }, "status": { "type": "string" } } } } } }, "meta": { "type": "object" } } },
+      "NotificationCreate": { "type": "object", "required": ["personId", "tipo", "titulo", "mensaje"], "properties": { "personId": { "type": "string" }, "tipo": { "type": "string" }, "titulo": { "type": "string" }, "mensaje": { "type": "string" }, "absenceId": { "type": "string", "nullable": true }, "jobId": { "type": "string", "nullable": true } } },
+      "EmailNotificationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eventId", "eventType", "absenceId", "recipient", "vacation"],
+        "properties": {
+          "eventId": { "type": "string" },
+          "eventType": { "type": "string", "enum": ["VACATION_APPROVED", "VACATION_REJECTED", "VACATION_REQUESTED", "VACATION_CANCELLED"] },
+          "absenceId": { "type": "string" },
+          "recipient": {
+            "type": "object",
+            "required": ["personId", "name", "email"],
+            "properties": { "personId": { "type": "string" }, "name": { "type": "string" }, "email": { "type": "string", "format": "email" } }
+          },
+          "vacation": {
+            "type": "object",
+            "required": ["employeeName", "startDate", "endDate", "totalDays"],
+            "properties": {
+              "employeeName": { "type": "string" },
+              "startDate": { "type": "string", "pattern": "^[0-9]{2}/[0-9]{2}/[0-9]{4}$" },
+              "endDate": { "type": "string", "pattern": "^[0-9]{2}/[0-9]{2}/[0-9]{4}$" },
+              "totalDays": { "type": "string", "pattern": "^[0-9]+(?:\\.5)?$" },
+              "comments": { "type": "string", "nullable": true },
+              "previousStatus": { "type": "string", "nullable": true }
+            }
+          }
+        }
+      },
+      "EmailNotificationAccepted": { "type": "object", "properties": { "data": { "type": "object", "properties": { "status": { "type": "string", "enum": ["ACCEPTED", "SKIPPED"] }, "eventId": { "type": "string" }, "message": { "type": "string" } } }, "meta": { "type": "object" } } },
+      "DeviceRequest": { "type": "object", "required": ["personId", "numemp", "firebaseToken"], "properties": { "personId": { "type": "string" }, "numemp": { "oneOf": [ { "type": "integer" }, { "type": "string" } ] }, "firebaseToken": { "type": "string" }, "platform": { "type": "string", "default": "UNKNOWN" } } }
+    }
+  }
+}

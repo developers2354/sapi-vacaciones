@@ -1,0 +1,7 @@
+# Propiedades no sensibles para ambiente local
+# Las propiedades sensibles (DB, credentials) van en config/secured/local-properties.yaml
+
+http:
+  private.port: "8094"
+
+  downstream.protocol: "HTTP"

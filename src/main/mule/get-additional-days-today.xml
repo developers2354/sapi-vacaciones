@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - GET /api/v1/additional-days/today?numEmpleado=X
+        GUARD (PARTE 22): ¿ya se asignaron días adicionales HOY (día natural America/Mexico_City)
+        para esta persona? Lo usa el XAPI ANTES de llamar a Oracle para impedir una 2.ª asignación
+        el mismo día (Oracle procesa el archivo de acumulación una vez al día).
+
+        Query: usa la columna dia_asignacion (indexada por uq_dias_adic_persona_dia).
+        Respuesta (raw, sin envelope, igual que /additional-days/history):
+          { "allowed": true|false, "count": N, "ultima_asignacion": "..." }
+    -->
+    <flow name="sapi-get-additional-days-today-flow" doc:id="sapi-vac-addtoday-flow-001">
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-vac-addtoday-start-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-addtoday-log-001"
+            message="#['Executing | ' ++ flow.name ++ ' | numEmpleado=' ++ (vars.numEmpleado default '')]" />
+
+        <try doc:name="Try DB Select" doc:id="sapi-vac-addtoday-try-001">
+            <db:select doc:name="SELECT asignaciones de hoy (MX)" doc:id="sapi-vac-addtoday-select-001"
+                config-ref="PostgreSQL_Config"
+                target="todayResult">
+                <db:sql><![CDATA[
+SELECT
+    COUNT(*)   AS cnt,
+    MAX(fecha) AS ultima
+FROM log_dias_adicionales
+WHERE num_empleado = :numEmpleado
+  AND dia_asignacion = (now() AT TIME ZONE 'America/Mexico_City')::date
+                ]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "numEmpleado" : vars.numEmpleado default ""
+}]]]></db:input-parameters>
+            </db:select>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Database query error on guard select: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Transform Response" doc:id="sapi-vac-addtoday-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import resultOk from dw::ResponseWrapper
+output application/json
+var row   = vars.todayResult[0]
+var count = (row.cnt default 0) as Number
+---
+resultOk({
+    "allowed"           : count == 0,
+    "count"             : count,
+    "ultima_asignacion" : if ((row.ultima default null) != null) row.ultima as String else null
+}, vars.startDate, correlationId)]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <ee:transform doc:name="Save Response to Var" doc:id="sapi-vac-addtoday-save-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="sapiToday"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-addtoday-log-002"
+            message="#['Completed | ' ++ flow.name ++ ' | numEmpleado=' ++ (vars.numEmpleado default '') ++ ' | allowed=' ++ (vars.sapiToday.data.response.allowed as String) ++ ' | count=' ++ (vars.sapiToday.data.response.count as String)]" />
+    </flow>
+</mule>

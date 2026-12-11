@@ -1,0 +1,72 @@
+# ------------------------------------------------------------------------------ #
+# Java defaults (https://github.com/github/gitignore/blob/master/Java.gitignore) #
+# ------------------------------------------------------------------------------ #
+*.class
+
+# Package Files #
+*.jar
+*.war
+*.ear
+
+# ------------------------------------------------------------------------------------------- #
+# Eclipse-specific (https://github.com/github/gitignore/blob/master/Global/Eclipse.gitignore) #
+# ------------------------------------------------------------------------------------------- #
+*.pydevproject
+.metadata
+bin/**
+tmp/**
+tmp/**/*
+*.tmp
+*.bak
+*.swp
+*~.nib
+local.properties
+
+
+
+# External tool builders
+.externalToolBuilders/
+
+# Locally stored "Eclipse launch configurations"
+*.launch
+
+# CDT-specific
+.cproject
+
+# PDT-specific
+.buildpath
+
+# --------------- #
+# Studio-specific #
+# --------------- #
+target/
+.mule/
+.DS_Store
+velocity.log
+# =============================================
+# SEGURIDAD: archivos con credenciales reales
+# =============================================
+settings.xml
+!settings.xml.template
+**/config/secured/prod-properties.yaml
+**/config/secured/local-properties.yaml
+*.jks
+*.p12
+*.pem
+*.cer
+*.log
+.env
+.env.local
+properties-qa/
+properties-prod/
+properties-dev/
+properties-local/
+.vscode/
+.claude/
+.tooling-project
+.settings/
+classpath
+project
+org.mulesoft.exportwizardsettings.prefs
+
+# .project y .classpath SI se versionan: Anypoint Studio los necesita para importar y compilar

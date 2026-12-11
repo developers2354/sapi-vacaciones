@@ -1,0 +1,486 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:java="http://www.mulesoft.org/schema/mule/java"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+
+    <!--
+        SAPI-VACACIONES - Notificaciones (PostgreSQL)
+        ==============================================
+        POST  /api/v1/notifications              → Insertar notificación (llamado por SAPI Oracle async)
+        GET   /api/v1/notifications?personId=X   → Consultar notificaciones no leídas (llamado por front vía XAPI)
+        PATCH /api/v1/notifications/read?personId=X → Marcar todas como leídas
+
+        Scheduler: limpieza de notificaciones expiradas cada hora.
+    -->
+
+    <!-- ============================================================
+         POST /api/v1/notifications
+         Inserta una notificación para un empleado o gerente.
+         Body: { personId, tipo, titulo, mensaje, absenceId?, jobId? }
+         ============================================================ -->
+    <flow name="sapi-post-notification-flow" doc:id="sapi-notif-post-flow-001">
+
+        <http:listener
+            path="/api/v1/notifications"
+            allowedMethods="POST"
+            config-ref="api-httpListenerConfig"
+            doc:name="POST Notification Listener"
+            doc:id="sapi-notif-post-listener-001">
+            <http:response statusCode="201">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-notif-post-start-001" />
+
+        <set-variable variableName="notifPayload" value="#[%dw 2.0 output application/java --- payload]"
+            doc:name="Save Notification Payload" doc:id="sapi-notif-post-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-notif-post-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (vars.notifPayload.personId default "") ++ " | tipo=" ++ (vars.notifPayload.tipo default "")]' />
+
+        <try doc:name="Try DB Insert Notification" doc:id="sapi-notif-post-try-001">
+            <db:insert doc:name="INSERT notifications_pendientes"
+                doc:id="sapi-notif-post-insert-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[INSERT INTO notifications_pendientes
+    (person_id, tipo, titulo, mensaje, absence_id, job_id, leida, created_at, expires_at)
+VALUES
+    (:personId, :tipo, :titulo, :mensaje, :absenceId, :jobId, FALSE, NOW(), NOW() + INTERVAL '7 days')]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId"  : vars.notifPayload.personId  default "",
+    "tipo"      : vars.notifPayload.tipo      default "GENERAL",
+    "titulo"    : vars.notifPayload.titulo    default "",
+    "mensaje"   : vars.notifPayload.mensaje   default "",
+    "absenceId" : vars.notifPayload.absenceId default null,
+    "jobId"     : vars.notifPayload.jobId     default null
+}]]]></db:input-parameters>
+            </db:insert>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Error inserting notification: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Llamada asíncrona para enviar Push Notification.
+             Interruptor global notifications.push.enabled: "false" = la notificación se guarda
+             (se ve en el portal) pero no se manda push a los dispositivos. -->
+        <choice doc:name="¿Push habilitado?" doc:id="sapi-notif-post-push-enabled-001">
+            <when expression="#[lower(p('notifications.push.enabled') default 'false') == 'true']">
+                <async doc:name="Async Push Notification" doc:id="sapi-notif-post-async-001">
+                    <flow-ref doc:name="Call sapi-send-push-notification-subflow" doc:id="sapi-notif-post-flowref-001" name="sapi-send-push-notification-subflow"/>
+                </async>
+            </when>
+            <otherwise>
+                <logger level="INFO" doc:name="Push desactivado" doc:id="sapi-notif-post-push-off-001"
+                    message='#[output application/java --- "PUSH OMITIDO (notifications.push.enabled=false) | personId=" ++ ((vars.notifPayload.personId default "") as String) ++ " | tipo=" ++ ((vars.notifPayload.tipo default "") as String)]' />
+            </otherwise>
+        </choice>
+
+        <ee:transform doc:name="Format Response 201" doc:id="sapi-notif-post-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        personId : vars.notifPayload.personId default "",
+        tipo     : vars.notifPayload.tipo     default "GENERAL",
+        status   : "CREATED"
+    },
+    meta: {
+        status        : "CREATED",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-notif-post-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | personId=" ++ (vars.notifPayload.personId default "")]' />
+    </flow>
+
+    <!-- ============================================================
+         GET /api/v1/notifications?personId=X
+         Retorna notificaciones no leídas de un empleado/gerente.
+         Query param: personId (requerido)
+         ============================================================ -->
+    <flow name="sapi-get-notifications-flow" doc:id="sapi-notif-get-flow-001">
+
+        <http:listener
+            path="/api/v1/notifications"
+            allowedMethods="GET"
+            config-ref="api-httpListenerConfig"
+            doc:name="GET Notifications Listener"
+            doc:id="sapi-notif-get-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-notif-get-start-001" />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-notif-get-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-notif-get-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ vars.personId]' />
+
+        <try doc:name="Try DB Select Notifications" doc:id="sapi-notif-get-try-001">
+            <db:select doc:name="SELECT notifications_pendientes"
+                doc:id="sapi-notif-get-select-001"
+                config-ref="PostgreSQL_Config"
+                target="notifResult">
+                <db:sql><![CDATA[SELECT id, person_id, tipo, titulo, mensaje, absence_id, job_id, leida, created_at
+FROM notifications_pendientes
+WHERE person_id = :personId
+  AND leida = FALSE
+  AND expires_at > NOW()
+ORDER BY created_at DESC
+LIMIT 50]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "personId": vars.personId }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 200" doc:id="sapi-notif-get-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var notifs = vars.notifResult default []
+---
+{
+    data: {
+        notifications: notifs map (n) -> {
+            id        : n.id          default 0,
+            personId  : n.person_id   default "",
+            tipo      : n.tipo        default "",
+            titulo    : n.titulo      default "",
+            mensaje   : n.mensaje     default "",
+            absenceId : n.absence_id  default null,
+            jobId     : n.job_id      default null,
+            leida     : n.leida       default false,
+            createdAt : if (n.created_at != null) ((n.created_at >> "UTC") as String {format: "yyyy-MM-dd'T'HH:mm:ss'Z'"}) else ""
+        },
+        total: sizeOf(notifs)
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-notif-get-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | total=" ++ (sizeOf(vars.notifResult default []) as String)]' />
+    </flow>
+
+    <!-- ============================================================
+         PATCH /api/v1/notifications/read?personId=X[&id=N]
+         Marca como leídas las notificaciones de personId: todas, o solo la `id` indicada
+         (siempre dentro de las de personId, así nadie marca las de otro).
+         Query params: personId (requerido), id (opcional, numérico)
+         ============================================================ -->
+    <flow name="sapi-patch-notifications-read-flow" doc:id="sapi-notif-read-flow-001">
+
+        <http:listener
+            path="/api/v1/notifications/read"
+            allowedMethods="PATCH"
+            config-ref="api-httpListenerConfig"
+            doc:name="PATCH Notifications Read Listener"
+            doc:id="sapi-notif-read-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-notif-read-start-001" />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-notif-read-var-001" />
+
+        <set-variable variableName="notifId"
+            value="#[attributes.queryParams.id default '']"
+            doc:name="Set id" doc:id="sapi-notif-read-var-id-001" />
+        <choice doc:name="¿id válido?" doc:id="sapi-notif-read-id-choice-001">
+            <when expression="#[!isEmpty(vars.notifId) and !(vars.notifId matches /^[0-9]{1,18}$/)]">
+                <raise-error type="APP:VALIDATION_ERROR" description="id debe ser numérico." doc:name="Raise Validation" doc:id="sapi-notif-read-id-400-001" />
+            </when>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-notif-read-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | id=" ++ (if (isEmpty(vars.notifId)) "todas" else vars.notifId)]' />
+
+        <try doc:name="Try DB Update Read" doc:id="sapi-notif-read-try-001">
+            <db:update doc:name="UPDATE notifications_pendientes SET leida=TRUE"
+                doc:id="sapi-notif-read-update-001"
+                config-ref="PostgreSQL_Config"
+                target="rowsUpdated">
+                <db:sql><![CDATA[UPDATE notifications_pendientes
+SET leida = TRUE
+WHERE person_id = :personId
+  AND leida = FALSE
+  AND expires_at > NOW()
+  AND (CAST(:id AS BIGINT) IS NULL OR id = CAST(:id AS BIGINT))]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "personId": vars.personId, "id": if (isEmpty(vars.notifId)) null else vars.notifId }]]]></db:input-parameters>
+            </db:update>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 200" doc:id="sapi-notif-read-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        personId     : vars.personId,
+        markedAsRead : (vars.rowsUpdated.affectedRows default 0) as Number,
+        status       : "SUCCESS"
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-notif-read-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | markedAsRead=" ++ ((vars.rowsUpdated.affectedRows default 0) as String)]' />
+    </flow>
+
+    <!-- ============================================================
+         SUBFLOW: Enviar Push Notification
+         Consulta el token del usuario y envía la notificación vía Firebase.
+         ============================================================ -->
+    <sub-flow name="sapi-send-push-notification-subflow" doc:id="sapi-push-subflow-001">
+        <logger level="INFO" doc:name="Logger Inicio Push" doc:id="sapi-push-log-001"
+            message='#["Iniciando envío de Push Notification para personId=" ++ (vars.notifPayload.personId default "")]' />
+            
+        <try doc:name="Try Get Token and Send Push" doc:id="sapi-push-try-001">
+            <db:select doc:name="SELECT firebase_token" doc:id="sapi-push-select-001" config-ref="PostgreSQL_Config" target="deviceTokens">
+                <db:sql><![CDATA[SELECT firebase_token FROM user_devices WHERE person_id = :personId]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "personId": vars.notifPayload.personId }]]]></db:input-parameters>
+            </db:select>
+            
+            <choice doc:name="Check if token exists" doc:id="sapi-push-choice-001">
+                <when expression="#[sizeOf(vars.deviceTokens default []) > 0]">
+                    <foreach doc:name="For Each Token" doc:id="sapi-push-foreach-001" collection="#[vars.deviceTokens]">
+                        <java:invoke-static doc:name="Invoke FirebaseNotificationService" doc:id="sapi-push-java-001" 
+                            class="com.coppel.firebase.FirebaseNotificationService" method="sendPushNotification(java.lang.String,java.lang.String,java.lang.String,java.util.Map,java.lang.String)">
+                            <java:args><![CDATA[#[output application/java
+---
+{
+    arg0: payload.firebase_token,
+    arg1: vars.notifPayload.titulo default "Notificación",
+    arg2: vars.notifPayload.mensaje default "",
+    arg3: {
+        "tipo": vars.notifPayload.tipo default "",
+        "absenceId": vars.notifPayload.absenceId default "",
+        "jobId": vars.notifPayload.jobId default ""
+    },
+    arg4: "${secure::firebase.credentials.base64}"
+}]]]></java:args>
+                        </java:invoke-static>
+                    </foreach>
+                    <logger level="INFO" doc:name="Logger Fin Push" doc:id="sapi-push-log-fin-001"
+                        message='#["Push Notification enviada a " ++ sizeOf(vars.deviceTokens) ++ " dispositivos para personId=" ++ vars.notifPayload.personId]' />
+                </when>
+                <otherwise>
+                    <logger level="INFO" doc:name="Logger No Token" doc:id="sapi-push-log-notoken-001"
+                        message='#["No se encontró firebase_token para personId=" ++ vars.notifPayload.personId ++ ". No se envía Push."]' />
+                </otherwise>
+            </choice>
+            <error-handler>
+                <on-error-continue type="ANY">
+                    <logger level="ERROR" doc:name="Logger Error Push" doc:id="sapi-push-log-error-001"
+                        message='#["Error al enviar Push Notification: " ++ error.description]' />
+                    <remove-variable variableName="httpStatus" doc:name="Remove httpStatus" doc:id="sapi-push-remove-httpstatus-001"/>
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!-- ============================================================
+         POST /api/v1/devices
+         Registra o actualiza el token de Firebase de un dispositivo.
+         Body: { personId, numemp, firebaseToken, platform }
+         ============================================================ -->
+    <flow name="sapi-post-device-flow" doc:id="sapi-device-post-flow-001">
+        <http:listener path="/api/v1/devices" allowedMethods="POST" config-ref="api-httpListenerConfig" doc:name="POST Device Listener" doc:id="sapi-device-post-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+        </http:listener>
+
+        <set-variable variableName="devicePayload" value="#[%dw 2.0 output application/java --- payload]" doc:name="Save Device Payload" doc:id="sapi-device-post-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio Device" doc:id="sapi-device-post-log-001"
+            message='#["Registrando dispositivo para personId=" ++ (vars.devicePayload.personId default "") ++ " numemp=" ++ (vars.devicePayload.numemp default "")]' />
+
+        <try doc:name="Try DB Upsert Device" doc:id="sapi-device-post-try-001">
+            <db:delete doc:name="DELETE existing device" doc:id="sapi-device-post-delete-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[DELETE FROM user_devices WHERE person_id = :personId OR firebase_token = :firebaseToken]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId": vars.devicePayload.personId,
+    "firebaseToken": vars.devicePayload.firebaseToken
+}]]]></db:input-parameters>
+            </db:delete>
+            <db:insert doc:name="INSERT user_devices" doc:id="sapi-device-post-insert-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[INSERT INTO user_devices (person_id, numemp, firebase_token, platform, last_updated)
+VALUES (:personId, :numemp, :firebaseToken, :platform, NOW())]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId": vars.devicePayload.personId,
+    "numemp": vars.devicePayload.numemp,
+    "firebaseToken": vars.devicePayload.firebaseToken,
+    "platform": vars.devicePayload.platform default "UNKNOWN"
+}]]]></db:input-parameters>
+            </db:insert>
+            <error-handler>
+                <on-error-propagate type="ANY">
+                    <raise-error type="APP:DB_ERROR" description="#['Error registrando dispositivo: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 200" doc:id="sapi-device-post-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status": "SUCCESS",
+    "message": "Dispositivo registrado correctamente"
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ============================================================
+         SCHEDULER: Limpieza de notificaciones expiradas
+         Corre cada hora. Elimina registros con expires_at < NOW().
+         ============================================================ -->
+    <flow name="sapi-cleanup-notifications-scheduler-flow" doc:id="sapi-notif-cleanup-flow-001">
+
+        <scheduler doc:name="Cleanup Scheduler (cada hora)" doc:id="sapi-notif-cleanup-scheduler-001">
+            <scheduling-strategy>
+                <fixed-frequency frequency="1" timeUnit="HOURS" startDelay="5"/>
+            </scheduling-strategy>
+        </scheduler>
+
+        <logger level="INFO" doc:name="Logger Inicio Cleanup" doc:id="sapi-notif-cleanup-log-001"
+            message='#["Executing | " ++ flow.name ++ " | Limpiando notificaciones expiradas"]' />
+
+        <try doc:name="Try DB Cleanup Notifications" doc:id="sapi-notif-cleanup-try-001">
+            <db:delete doc:name="DELETE expired notifications"
+                doc:id="sapi-notif-cleanup-delete-001"
+                config-ref="PostgreSQL_Config"
+                target="deletedCount">
+                <db:sql><![CDATA[DELETE FROM notifications_pendientes WHERE expires_at < NOW()]]></db:sql>
+            </db:delete>
+            <error-handler>
+                <on-error-continue type="ANY">
+                    <logger level="WARN" doc:name="Warn Cleanup Failed"
+                        message='#["WARN | " ++ flow.name ++ " | Error en limpieza de notificaciones | error=" ++ error.description]' />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Fin Cleanup" doc:id="sapi-notif-cleanup-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | Notificaciones eliminadas=" ++ (vars.deletedCount default 0 as String)]' />
+    </flow>
+
+    <!-- ============================================================
+         SCHEDULER: Limpieza de vacation_action_jobs expirados
+         Corre cada hora. Elimina registros con expires_at < NOW().
+         ============================================================ -->
+    <flow name="sapi-cleanup-vacation-jobs-scheduler-flow" doc:id="sapi-jobs-cleanup-flow-001">
+
+        <scheduler doc:name="Cleanup Jobs Scheduler (cada hora)" doc:id="sapi-jobs-cleanup-scheduler-001">
+            <scheduling-strategy>
+                <fixed-frequency frequency="1" timeUnit="HOURS" startDelay="10"/>
+            </scheduling-strategy>
+        </scheduler>
+
+        <logger level="INFO" doc:name="Logger Inicio Jobs Cleanup" doc:id="sapi-jobs-cleanup-log-001"
+            message='#["Executing | " ++ flow.name ++ " | Limpiando vacation_action_jobs expirados"]' />
+
+        <try doc:name="Try DB Cleanup Jobs" doc:id="sapi-jobs-cleanup-try-001">
+            <db:delete doc:name="DELETE expired vacation jobs"
+                doc:id="sapi-jobs-cleanup-delete-001"
+                config-ref="PostgreSQL_Config"
+                target="deletedJobsCount">
+                <db:sql><![CDATA[DELETE FROM log_vacation_action_jobs WHERE expires_at < NOW()]]></db:sql>
+            </db:delete>
+            <error-handler>
+                <on-error-continue type="ANY">
+                    <logger level="WARN" doc:name="Warn Jobs Cleanup Failed"
+                        message='#["WARN | " ++ flow.name ++ " | Error en limpieza de vacation jobs | error=" ++ error.description]' />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="Logger Fin Jobs Cleanup" doc:id="sapi-jobs-cleanup-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | Jobs eliminados=" ++ (vars.deletedJobsCount default 0 as String)]' />
+    </flow>
+
+</mule>

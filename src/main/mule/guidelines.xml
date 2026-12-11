@@ -1,0 +1,223 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - Lineamientos (RF12-14). Tabla public.documentos_portal (sql/09).
+          GET /api/v1/guidelines/metadata → { existe, nombreArchivo, tamanoBytes, sha256, version, actualizadoPor, actualizadoEn }
+          GET /api/v1/guidelines          → PDF (application/pdf) + Content-Disposition inline + ETag "<version>"; 404 si no existe
+          PUT /api/v1/guidelines          → body binario application/pdf
+                headers: If-Match (versión que tenía el usuario; obligatorio si ya existe documento),
+                         x-actualizado-por (num_empleado, lo pone bapi desde el token), x-file-name (URL-encoded)
+                Valida %PDF-, 1 B..20 MiB; calcula sha256. Control optimista: UPDATE ... WHERE version = If-Match.
+                412 (APP:PRECONDITION_FAILED) si la versión no coincide. Responde la metadata nueva.
+        Quién puede subir lo valida bapi (GUIDELINES_WRITE).
+        El contenido viaja a PostgreSQL como Base64 y se convierte con decode(..., 'base64'):
+        el driver JDBC no reconoce el stream binario de DataWeave como parámetro bytea.
+    -->
+
+    <!-- ── GET /guidelines/metadata ── -->
+    <flow name="sapi-get-guidelines-metadata-flow" doc:id="sapi-vac-guide-meta-001">
+        <flow-ref name="sapi-guidelines-select-metadata-subflow" doc:name="Select Metadata" doc:id="sapi-vac-guide-meta-select-001" />
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-guide-meta-ok-001" />
+    </flow>
+
+    <!-- ── GET /guidelines (PDF) ── -->
+    <flow name="sapi-get-guidelines-file-flow" doc:id="sapi-vac-guide-file-001">
+        <try doc:name="Try DB Select PDF" doc:id="sapi-vac-guide-file-try-001">
+            <db:select doc:name="SELECT contenido" doc:id="sapi-vac-guide-file-select-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT contenido, nombre_archivo, version
+FROM documentos_portal
+WHERE codigo = 'LINEAMIENTOS'
+LIMIT 1]]></db:sql>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-guide-file-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-guide-file-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Existe?" doc:id="sapi-vac-guide-file-choice-001">
+            <when expression="#[sizeOf(payload) == 0]">
+                <raise-error type="APP:NOT_FOUND" description="Aún no se han publicado los lineamientos." doc:name="Raise Not Found" doc:id="sapi-vac-guide-file-404-001" />
+            </when>
+        </choice>
+        <set-variable variableName="guideRow" value="#[output application/java --- { nombre: payload[0].nombre_archivo, version: payload[0].version }]" doc:name="Save Row" doc:id="sapi-vac-guide-file-row-001" />
+        <set-payload value="#[payload[0].contenido]" mimeType="application/pdf" doc:name="Set PDF" doc:id="sapi-vac-guide-file-payload-001" />
+        <set-variable variableName="httpStatus" value="200" doc:name="Set httpStatus" doc:id="sapi-vac-guide-file-status-001" />
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="sapi-vac-guide-file-headers-001"
+            value="#[output application/java
+var safeName = ((vars.guideRow.nombre default 'Lineamientos.pdf') as String) replace /[^A-Za-z0-9._ \-]/ with '_'
+---
+{
+    'Content-Type': 'application/pdf',
+    'Content-Disposition': 'inline; filename=&quot;' ++ safeName ++ '&quot;',
+    'ETag': '&quot;' ++ (vars.guideRow.version as String) ++ '&quot;',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-cache'
+}]" />
+    </flow>
+
+    <!-- ── PUT /guidelines ── -->
+    <flow name="sapi-put-guidelines-flow" doc:id="sapi-vac-guide-put-001">
+        <ee:transform doc:name="Validate Upload" doc:id="sapi-vac-guide-put-validate-001">
+            <ee:variables>
+                <ee:set-variable variableName="guideUpload"><![CDATA[%dw 2.0
+import toBase64, toHex from dw::core::Binaries
+import hashWith from dw::Crypto
+import decodeURIComponent from dw::core::URL
+output application/java
+var maxBytes  = 20971520
+var bytes     = payload as Binary default ("" as Binary)
+var size      = sizeOf(bytes)
+var head      = if (size > 0) toBase64(bytes) [0 to 5] else ""
+var ifMatchRaw = (attributes.headers['if-match'] default "") as String
+var ifMatch   = trim(ifMatchRaw replace /^W\// with "" replace /"/ with "")
+var por       = trim((attributes.headers['x-actualizado-por'] default "") as String)
+var rawName   = trim(decodeURIComponent((attributes.headers['x-file-name'] default "") as String))
+var baseName  = (rawName splitBy /[\\\/]/)[-1] default ""
+var cleanName = (baseName replace /[^A-Za-z0-9._ \-áéíóúÁÉÍÓÚñÑ]/ with "_")
+var fileName  = if (isEmpty(cleanName)) "Lineamientos.pdf"
+                else if (lower(cleanName) endsWith ".pdf") cleanName[0 to (min([sizeOf(cleanName), 255]) - 1)]
+                else (cleanName[0 to (min([sizeOf(cleanName), 250]) - 1)]) ++ ".pdf"
+---
+if (size == 0)                       { error: "El archivo está vacío." }
+else if (size > maxBytes)            { error: "El archivo no puede pesar más de 20 MB." }
+else if (head != "JVBERi")           { error: "El archivo no es un PDF válido." }
+else if (!(por matches /^\d{1,50}$/)) { error: "Falta el usuario que actualiza el documento." }
+else if (!isEmpty(ifMatch) and !(ifMatch matches /^\d{1,18}$/)) { error: "If-Match debe ser la versión numérica del documento." }
+else {
+    error    : null,
+    size     : size,
+    sha256   : lower(toHex(hashWith(bytes, "SHA-256"))),
+    fileName : fileName,
+    ifMatch  : if (isEmpty(ifMatch)) null else (ifMatch as Number),
+    por      : por
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="¿Archivo válido?" doc:id="sapi-vac-guide-put-choice-001">
+            <when expression="#[vars.guideUpload.error != null]">
+                <raise-error type="APP:VALIDATION_ERROR" description="#[vars.guideUpload.error]" doc:name="Raise Invalid" doc:id="sapi-vac-guide-put-400-001" />
+            </when>
+        </choice>
+        <logger level="INFO" doc:name="Logger Upload" doc:id="sapi-vac-guide-put-log-001"
+            message='#[output application/java --- "GUIDELINES | PUT | por=" ++ vars.guideUpload.por ++ " | archivo=" ++ vars.guideUpload.fileName ++ " | bytes=" ++ (vars.guideUpload.size as String) ++ " | ifMatch=" ++ ((vars.guideUpload.ifMatch default "-") as String)]' />
+
+        <try doc:name="Try DB Write" doc:id="sapi-vac-guide-put-try-001">
+            <choice doc:name="¿Primera versión?" doc:id="sapi-vac-guide-put-mode-001">
+                <when expression="#[vars.guideUpload.ifMatch == null]">
+                    <!-- Sin If-Match solo se permite crear: si ya existe, ON CONFLICT no inserta → 412 -->
+                    <db:insert doc:name="INSERT documento" doc:id="sapi-vac-guide-put-insert-001" config-ref="PostgreSQL_Config">
+                        <db:sql><![CDATA[INSERT INTO documentos_portal
+    (codigo, contenido, nombre_archivo, mime_type, tamano_bytes, sha256, version, actualizado_por)
+VALUES
+    ('LINEAMIENTOS', decode(:contenidoB64, 'base64'), :nombre, 'application/pdf', :tamano, :sha256, 1, :por)
+ON CONFLICT (codigo) DO NOTHING]]></db:sql>
+                        <db:input-parameters><![CDATA[#[import toBase64 from dw::core::Binaries
+output application/java
+---
+{
+    "contenidoB64" : toBase64(payload as Binary),
+    "nombre"    : vars.guideUpload.fileName,
+    "tamano"    : vars.guideUpload.size,
+    "sha256"    : vars.guideUpload.sha256,
+    "por"       : vars.guideUpload.por
+}]]]></db:input-parameters>
+                    </db:insert>
+                </when>
+                <otherwise>
+                    <db:update doc:name="UPDATE documento" doc:id="sapi-vac-guide-put-update-001" config-ref="PostgreSQL_Config">
+                        <db:sql><![CDATA[UPDATE documentos_portal
+   SET contenido = decode(:contenidoB64, 'base64'),
+       nombre_archivo = :nombre,
+       tamano_bytes = :tamano,
+       sha256 = :sha256,
+       version = version + 1,
+       actualizado_por = :por
+ WHERE codigo = 'LINEAMIENTOS'
+   AND version = :version]]></db:sql>
+                        <db:input-parameters><![CDATA[#[import toBase64 from dw::core::Binaries
+output application/java
+---
+{
+    "contenidoB64" : toBase64(payload as Binary),
+    "nombre"    : vars.guideUpload.fileName,
+    "tamano"    : vars.guideUpload.size,
+    "sha256"    : vars.guideUpload.sha256,
+    "por"       : vars.guideUpload.por,
+    "version"   : vars.guideUpload.ifMatch
+}]]]></db:input-parameters>
+                    </db:update>
+                </otherwise>
+            </choice>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-guide-put-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-guide-put-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-guide-put-log-query-001" message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <choice doc:name="¿Se guardó?" doc:id="sapi-vac-guide-put-saved-001">
+            <when expression="#[(payload.affectedRows default 0) == 0]">
+                <raise-error type="APP:PRECONDITION_FAILED" doc:name="Raise Version Conflict" doc:id="sapi-vac-guide-put-412-001"
+                    description="El documento fue actualizado por otra persona. Recarga la página e intenta de nuevo." />
+            </when>
+        </choice>
+
+        <flow-ref name="sapi-guidelines-select-metadata-subflow" doc:name="Select Metadata" doc:id="sapi-vac-guide-put-meta-001" />
+        <flow-ref name="sapi-portal-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-guide-put-ok-001" />
+    </flow>
+
+    <!-- Metadata del documento (sin el contenido). Salida: payload JSON -->
+    <sub-flow name="sapi-guidelines-select-metadata-subflow" doc:id="sapi-vac-guide-meta-subflow-001">
+        <try doc:name="Try DB Select Metadata" doc:id="sapi-vac-guide-meta-try-001">
+            <db:select doc:name="SELECT metadata" doc:id="sapi-vac-guide-meta-sql-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT nombre_archivo, tamano_bytes, sha256, version, actualizado_por, actualizado_en
+FROM documentos_portal
+WHERE codigo = 'LINEAMIENTOS'
+LIMIT 1]]></db:sql>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-guide-meta-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-guide-meta-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Format Metadata" doc:id="sapi-vac-guide-meta-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var r = payload[0]
+---
+if (r == null) { existe: false }
+else {
+    existe         : true,
+    nombreArchivo  : r.nombre_archivo,
+    tamanoBytes    : r.tamano_bytes,
+    sha256         : r.sha256,
+    version        : r.version,
+    actualizadoPor : r.actualizado_por,
+    actualizadoEn  : r.actualizado_en
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </sub-flow>
+
+</mule>

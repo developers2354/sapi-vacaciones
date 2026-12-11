@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - POST /api/v1/additional-days/outbox
+        Dead Letter Safety Net: guarda en la tabla outbox cuando la VM Queue
+        agotó todos sus reintentos y el log normal no pudo registrarse.
+
+        Body esperado (mismo que /additional-days/log):
+        {
+            "num_empleado"    : "300000000000101",
+            "num_gerente"     : "300000012345678",
+            "num_adicionales" : 10,
+            "idu_motivo"      : 4,
+            "des_motivo"      : "Otro",
+            "des_otromotivo"  : "se autoriza por el jefe directo",
+            "plan_name"       : "Plan Vacaciones Dias Adicionales",
+            "assignment_id"   : "E90000001",
+            "correlation_id"  : "mule-correlation-uuid"
+        }
+
+        Idempotencia:
+          ON CONFLICT (correlation_id) DO NOTHING
+          → Reintentos seguros, sin duplicados.
+
+        Status inicial: PENDING
+          → Un scheduler futuro puede leer PENDING y reintentar el INSERT
+            en log_dias_adicionales (tabla principal).
+
+        Usado por:
+          - BAPI post-additional-days-outbox.xml (proxy)
+          - XAPI retry-additional-days-log.xml (Dead Letter handler)
+    -->
+    <flow name="sapi-post-additional-days-outbox-flow" doc:id="sapi-vac-outbox-flow-001">
+
+        <!-- Deserializar el stream JSON ANTES de cualquier acceso a payload -->
+        <ee:transform doc:name="Deserialize and Save Payload" doc:id="sapi-vac-outbox-deserialize-001">
+            <ee:variables>
+                <ee:set-variable variableName="reqPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-outbox-log-001"
+            message="#['Executing | ' ++ flow.name ++ ' | num_empleado=' ++ (vars.reqPayload.num_empleado default '') ++ ' | correlation_id=' ++ (vars.reqPayload.correlation_id default 'N/A')]" />
+
+        <try doc:name="Try DB Insert Outbox" doc:id="sapi-vac-outbox-try-001">
+            <!--
+                INSERT en log_dias_adicionales_outbox con status=PENDING.
+                ON CONFLICT (correlation_id) DO NOTHING → idempotente.
+                proximo_intento = NOW() para que el scheduler lo procese de inmediato.
+            -->
+            <db:insert doc:name="INSERT log_dias_adicionales_outbox (idempotente)" doc:id="sapi-vac-outbox-insert-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[
+INSERT INTO log_dias_adicionales_outbox
+    (correlation_id, num_empleado, num_gerente, num_adicionales,
+     idu_motivo, des_otromotivo, plan_name, assignment_id,
+     status, intentos, max_intentos, proximo_intento)
+VALUES
+    (:correlationId, :numEmpleado, :numGerente, :numAdicionales,
+     :iduMotivo, :desOtromotivo, :planName, :assignmentId,
+     'PENDING', 0, 3, NOW())
+ON CONFLICT (correlation_id) DO NOTHING
+                ]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "correlationId" : vars.reqPayload.correlation_id  default null,
+    "numEmpleado"   : vars.reqPayload.num_empleado    default "",
+    "numGerente"    : vars.reqPayload.num_gerente     default "",
+    "numAdicionales": vars.reqPayload.num_adicionales default 0,
+    "iduMotivo"     : vars.reqPayload.idu_motivo      default null,
+    "desOtromotivo" : vars.reqPayload.des_otromotivo  default "",
+    "planName"      : vars.reqPayload.plan_name       default "",
+    "assignmentId"  : vars.reqPayload.assignment_id   default ""
+}]]]></db:input-parameters>
+            </db:insert>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error on outbox insert: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Database query error on outbox insert: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Capturar affectedRows antes de cambiar el payload -->
+        <ee:transform doc:name="Set affectedRows" doc:id="sapi-vac-outbox-setvar-001">
+            <ee:variables>
+                <ee:set-variable variableName="affectedRows"><![CDATA[%dw 2.0
+output application/java
+---
+payload.affectedRows default 0]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <ee:transform doc:name="Transform Response" doc:id="sapi-vac-outbox-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "success"       : true,
+    "affectedRows"  : vars.affectedRows default 0,
+    "correlation_id": vars.reqPayload.correlation_id default "",
+    "status"        : "PENDING"
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-outbox-log-002"
+            message="#['Completed | ' ++ flow.name ++ ' | affectedRows=' ++ (vars.affectedRows as String) ++ ' | correlation_id=' ++ (vars.reqPayload.correlation_id default 'N/A')]" />
+    </flow>
+
+    <!-- ============================================================
+         OUTBOX PROCESSOR (scheduler) — motor de reintentos DURABLE.
+         Reemplaza la cola VM volátil: lee los PENDING vencidos del
+         outbox y los reintenta contra log_dias_adicionales (tabla
+         principal). Backoff por fn_calcular_proximo_intento; tras
+         max_intentos → FAILED (revisión manual).
+         Multi-réplica: el INSERT final es idempotente (ON CONFLICT
+         correlation_id DO NOTHING), por lo que si dos réplicas tomaran
+         la misma fila no se duplica el registro. Además, cada réplica
+         reclama su lote dentro de una transacción (FOR UPDATE SKIP LOCKED
+         + "lease" de 5 min en proximo_intento), así que dos réplicas no
+         toman las mismas filas.
+         ============================================================ -->
+    <flow name="sapi-outbox-processor-scheduler-flow" doc:id="sapi-vac-outbox-proc-flow-001">
+        <scheduler doc:name="Outbox Processor (cada 60s)" doc:id="sapi-vac-outbox-proc-sched-001">
+            <scheduling-strategy>
+                <fixed-frequency frequency="60" timeUnit="SECONDS" />
+            </scheduling-strategy>
+        </scheduler>
+
+        <!-- 1) Reclamar un lote de PENDING vencidos. El FOR UPDATE solo protege dentro de una transacción:
+                se bloquean las filas, se les recorre proximo_intento 5 min (lease) y se confirma. Las otras
+                réplicas ya no las ven; si esta réplica se cae a medio proceso, vuelven a salir en 5 min. -->
+        <try doc:name="Reclamar lote (tx)" doc:id="sapi-vac-outbox-proc-claim-tx-001" transactionalAction="ALWAYS_BEGIN">
+            <db:select doc:name="SELECT outbox PENDING due" doc:id="sapi-vac-outbox-proc-select-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[
+SELECT id, correlation_id, num_empleado, num_gerente, num_adicionales,
+       idu_motivo, des_otromotivo, intentos, max_intentos
+FROM log_dias_adicionales_outbox
+WHERE status = 'PENDING' AND proximo_intento <= NOW()
+ORDER BY proximo_intento
+LIMIT 50
+FOR UPDATE SKIP LOCKED
+                ]]></db:sql>
+            </db:select>
+            <!-- Materializar las filas (máx. 50) antes del commit: el cursor de la consulta se cierra con la transacción -->
+            <set-payload value="#[output application/java --- payload map $]" doc:name="Filas a lista" doc:id="sapi-vac-outbox-proc-list-001" />
+            <choice doc:name="¿Hay filas?" doc:id="sapi-vac-outbox-proc-claim-choice-001">
+                <when expression="#[not isEmpty(payload)]">
+                    <db:update doc:name="Lease 5 min" doc:id="sapi-vac-outbox-proc-lease-001"
+                        config-ref="PostgreSQL_Config" target="outboxLease">
+                        <db:sql><![CDATA[
+UPDATE log_dias_adicionales_outbox
+SET proximo_intento = NOW() + INTERVAL '5 minutes'
+WHERE id = ANY (string_to_array(:ids, ',')::integer[])
+                        ]]></db:sql>
+                        <db:input-parameters><![CDATA[#[output application/java
+---
+{ "ids": (payload map ($.id as String)) joinBy "," }]]]></db:input-parameters>
+                    </db:update>
+                </when>
+            </choice>
+        </try>
+
+        <foreach doc:name="Por cada PENDING" doc:id="sapi-vac-outbox-proc-foreach-001" collection="#[payload]">
+            <set-variable variableName="row" value="#[payload]"
+                doc:name="Save row" doc:id="sapi-vac-outbox-proc-row-001" />
+            <try doc:name="Try procesar fila" doc:id="sapi-vac-outbox-proc-try-001">
+                <!-- 2) INSERT idempotente en la tabla principal -->
+                <db:insert doc:name="INSERT log_dias_adicionales" doc:id="sapi-vac-outbox-proc-insert-001"
+                    config-ref="PostgreSQL_Config">
+                    <db:sql><![CDATA[
+INSERT INTO log_dias_adicionales
+    (num_empleado, num_gerente, num_adicionales, idu_motivo, des_motivo, des_otromotivo, correlation_id, dia_asignacion)
+VALUES
+    (:numEmpleado, :numGerente, :numAdicionales, :iduMotivo, '', :desOtromotivo, :correlationId, (now() AT TIME ZONE 'America/Mexico_City')::date)
+ON CONFLICT DO NOTHING
+                    ]]></db:sql>
+                    <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "numEmpleado"   : vars.row.num_empleado    default "",
+    "numGerente"    : vars.row.num_gerente     default "",
+    "numAdicionales": vars.row.num_adicionales default 0,
+    "iduMotivo"     : vars.row.idu_motivo      default null,
+    "desOtromotivo" : vars.row.des_otromotivo  default "",
+    "correlationId" : vars.row.correlation_id  default null
+}]]]></db:input-parameters>
+                </db:insert>
+
+                <!-- 3) Éxito → PROCESSED -->
+                <db:update doc:name="UPDATE outbox PROCESSED" doc:id="sapi-vac-outbox-proc-ok-001"
+                    config-ref="PostgreSQL_Config">
+                    <db:sql><![CDATA[
+UPDATE log_dias_adicionales_outbox
+SET status = 'PROCESSED', fecha_proceso = NOW(), error_msg = NULL
+WHERE id = :id
+                    ]]></db:sql>
+                    <db:input-parameters><![CDATA[#[{ "id": vars.row.id }]]]></db:input-parameters>
+                </db:update>
+
+                <error-handler>
+                    <!-- 4) Falla → backoff; si agota intentos → FAILED -->
+                    <on-error-continue type="ANY" doc:name="Backoff / FAILED" doc:id="sapi-vac-outbox-proc-fail-001">
+                        <db:update doc:name="UPDATE outbox retry/FAILED" doc:id="sapi-vac-outbox-proc-bump-001"
+                            config-ref="PostgreSQL_Config">
+                            <db:sql><![CDATA[
+UPDATE log_dias_adicionales_outbox
+SET intentos        = intentos + 1,
+    proximo_intento = fn_calcular_proximo_intento(intentos),
+    status          = CASE WHEN intentos + 1 >= max_intentos THEN 'FAILED' ELSE 'PENDING' END,
+    error_msg       = :err
+WHERE id = :id
+                            ]]></db:sql>
+                            <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "id"  : vars.row.id,
+    "err" : (error.description default "unknown") as String
+}]]]></db:input-parameters>
+                        </db:update>
+                    </on-error-continue>
+                </error-handler>
+            </try>
+        </foreach>
+
+        <logger level="DEBUG" doc:name="Logger Outbox Processor" doc:id="sapi-vac-outbox-proc-log-001"
+            message="#['Outbox processor tick completado']" />
+    </flow>
+</mule>

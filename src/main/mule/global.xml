@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule
+	xmlns:email="http://www.mulesoft.org/schema/mule/email"
+	xmlns:db="http://www.mulesoft.org/schema/mule/db"
+	xmlns:api-gateway="http://www.mulesoft.org/schema/mule/api-gateway"
+	xmlns:secure-properties="http://www.mulesoft.org/schema/mule/secure-properties"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns:java="http://www.mulesoft.org/schema/mule/java"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+	http://www.mulesoft.org/schema/mule/email http://www.mulesoft.org/schema/mule/email/current/mule-email.xsd
+	http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/secure-properties http://www.mulesoft.org/schema/mule/secure-properties/current/mule-secure-properties.xsd
+http://www.mulesoft.org/schema/mule/api-gateway http://www.mulesoft.org/schema/mule/api-gateway/current/mule-api-gateway.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+
+	<!-- Properties are loaded in the order of precedence: -->
+	<!-- 1) Secure environment properties -->
+	<!-- 2) Regular environment properties -->
+	<!-- 3) Common regular properties -->
+
+	<!-- Secure properties -->
+	<secure-properties:config
+		name="secure-env-properties"
+		doc:name="Secured Environment Configuration properties"
+		doc:id="sapi-vac-sec-prop-001"
+		file="config/secured/${mule.env}-properties.yaml" key="${mule.key}"
+		doc:description="Environment specific secure properties">
+		<secure-properties:encrypt algorithm="AES" mode="CBC" />
+	</secure-properties:config>
+
+	<!-- Non-secure properties -->
+	<configuration-properties
+		doc:name="Environment Configuration properties"
+		doc:description="Environment specific regular properties"
+		doc:id="sapi-vac-env-prop-001"
+		file="config/${mule.env}-properties.yaml" />
+
+	<!-- Common Regular properties -->
+	<configuration-properties
+		doc:name="Common Configuration properties"
+		doc:description="Common - Environment independent regular properties"
+		doc:id="sapi-vac-common-prop-001"
+		file="config/common.yaml" />
+
+	<http:listener-config
+		name="api-httpListenerConfig"
+		doc:name="HTTP Listener config"
+		doc:id="sapi-vac-listener-config-001">
+		<http:listener-connection host="0.0.0.0" port="${http.private.port}" />
+	</http:listener-config>
+
+	<global-property doc:name="Global Property" doc:id="sapi-vac-key-001"   name="mule.key" value="1234567890123456" />
+	<global-property doc:name="Global Property" doc:id="sapi-vac-env-001"   name="mule.env" value="local" />
+
+	<!-- API Autodiscovery: liga esta app a su instancia de API Manager (apiId) y aplica
+	     las políticas del gateway sobre el flujo principal. El apiId NO se hardcodea: se inyecta
+	     como variable de entrada (propiedad de deploy / variable de entorno 'api.id').
+	     Deploy:  mvn deploy -Pdeploy-<env> -Dapi.id=<ID_DE_LA_INSTANCIA>
+	     Local:   -M-Dapi.id=<ID> -M-Danypoint.platform.gatekeeper=disabled  (no conecta a API Manager).
+	<api-gateway:autodiscovery apiId="${api.id}" doc:name="API Autodiscovery" doc:id="sapi-vac-autodiscovery-001" flowRef="sapi-vacaciones-main" />
+	 -->
+	<!-- Conexión a PostgreSQL para tabla usuarios_suplentes -->
+	<db:config name="PostgreSQL_Config" doc:name="PostgreSQL Config" doc:id="sapi-vac-db-config-001">
+		<db:generic-connection
+			driverClassName="org.postgresql.Driver"
+			url="jdbc:postgresql://${secure::db.host}:5432/${secure::db.name}?connectTimeout=10&amp;socketTimeout=60"
+			user="${secure::db.user}"
+			password="${secure::db.password}" >
+			<!-- maxWait=1000ms: evita fallas rápidas bajo carga (anterior: 30ms era muy agresivo) -->
+			<!-- maxPoolSize=20: cap explícito para evitar conexiones descontroladas bajo carga -->
+			<db:pooling-profile
+				maxPoolSize="20"
+				minPoolSize="2"
+				acquireIncrement="2"
+				maxWait="1000"
+				maxIdleTime="300" />
+		</db:generic-connection>
+	</db:config>
+
+	<!-- AWS SES SMTP. Usuario y password se resuelven exclusivamente desde Secure Properties. -->
+	<email:smtp-config name="SMTP_Email_Config" doc:name="SMTP AWS SES" doc:id="sapi-vac-smtp-config-001" from="${secure::smtp.from}">
+		<email:smtp-connection
+			host="${secure::smtp.host}"
+			port="${secure::smtp.port}"
+			user="${secure::smtp.username}"
+			password="${secure::smtp.password}"
+			connectionTimeout="10"
+			readTimeout="15"
+			writeTimeout="15"
+			properties="#[{
+				'mail.smtp.auth': 'true',
+				'mail.smtp.starttls.enable': 'true',
+				'mail.smtp.starttls.required': 'true'
+			}]" />
+	</email:smtp-config>
+
+</mule>

@@ -1,0 +1,404 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI-VACACIONES — Main entry point
+
+        Rutas soportadas:
+          GET    /api/v1/employee/substitutes              → sapi-get-all-substitutes-flow
+          GET    /api/v1/employee/substitutes/manager/{personIdGerente} → sapi-get-substitutes-by-manager-flow
+          GET    /api/v1/employee/substitutes/{id}         → sapi-get-substitute-by-id-flow
+          POST   /api/v1/employee/substitutes              → sapi-post-substitute-flow
+          PATCH  /api/v1/employee/substitutes/{id}         → sapi-patch-substitute-flow
+          DELETE /api/v1/employee/substitutes/{id}         → sapi-delete-substitute-flow
+          GET    /api/v1/catalog/reasons                   → sapi-get-motivos-vacaciones-flow
+          POST   /api/v1/additional-days/log               → sapi-post-additional-days-log-flow
+          POST   /api/v1/additional-days/outbox            → sapi-post-additional-days-outbox-flow (Dead Letter Safety Net)
+          GET    /api/v1/additional-days/history/{id}      → sapi-get-additional-days-history-flow
+          GET    /api/v1/portal/permissions                → sapi-get-portal-permissions-list-flow
+          GET    /api/v1/portal/permissions/{numEmpleado}  → sapi-get-portal-permission-flow
+          PUT    /api/v1/portal/permissions/{numEmpleado}  → sapi-put-portal-permission-flow
+          DELETE /api/v1/portal/permissions/{numEmpleado}  → sapi-delete-portal-permission-flow
+          GET    /api/v1/guidelines/metadata               → sapi-get-guidelines-metadata-flow
+          GET    /api/v1/guidelines                        → sapi-get-guidelines-file-flow
+          PUT    /api/v1/guidelines                        → sapi-put-guidelines-flow
+    -->
+    <flow name="sapi-vacaciones-main" doc:id="sapi-vac-main-flow-001">
+        <http:listener
+            path="/api/v1/*"
+            config-ref="api-httpListenerConfig"
+            doc:name="HTTP Listener"
+            doc:id="sapi-vac-main-listener-001">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[vars.outboundHeaders default {}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[vars.outboundHeaders default {}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[now()]"
+            doc:name="Set StartDate" doc:id="sapi-vac-main-startdate-001" />
+
+        <choice doc:name="Route by Method + Path" doc:id="sapi-vac-main-router-001">
+
+            <!-- GET /api/v1/employee/substitutes (sin segmento extra) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/?$/) != false)]">
+                <flow-ref name="sapi-get-all-substitutes-flow" doc:name="→ Get All Substitutes" doc:id="sapi-vac-main-ref-get-all-001" />
+            </when>
+
+            <!-- GET /api/v1/employee/substitutes/manager/{personIdGerente} -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/manager\/[^\/]+/) != false)]">
+                <set-variable variableName="personIdGerente"
+                    value="#[(attributes.requestPath splitBy '/') [-1]]"
+                    doc:name="Extract personIdGerente from path" doc:id="sapi-vac-main-extract-pid-mgr-001" />
+                <flow-ref name="sapi-get-substitutes-by-manager-flow" doc:name="→ Get Substitutes By Manager" doc:id="sapi-vac-main-ref-get-mgr-001" />
+            </when>
+
+            <!-- GET /api/v1/employee/substitutes/{id} -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/[^\/]+/) != false)]">
+                <set-variable variableName="substituteId"
+                    value="#[(attributes.requestPath splitBy '/') [-1]]"
+                    doc:name="Extract id from path" doc:id="sapi-vac-main-extract-id-get-001" />
+                <flow-ref name="sapi-get-substitute-by-id-flow" doc:name="→ Get Substitute By Id" doc:id="sapi-vac-main-ref-get-id-001" />
+            </when>
+
+            <!-- POST /api/v1/employee/substitutes -->
+            <when expression="#[attributes.method == 'POST' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/?/) != false)]">
+                <flow-ref name="sapi-post-substitute-flow" doc:name="→ Post Substitute" doc:id="sapi-vac-main-ref-post-001" />
+            </when>
+
+            <!-- PATCH /api/v1/employee/substitutes/{id} -->
+            <when expression="#[attributes.method == 'PATCH' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/[^\/]+/) != false)]">
+                <set-variable variableName="substituteId"
+                    value="#[(attributes.requestPath splitBy '/') [-1]]"
+                    doc:name="Extract id from path" doc:id="sapi-vac-main-extract-id-patch-001" />
+                <flow-ref name="sapi-patch-substitute-flow" doc:name="→ Patch Substitute" doc:id="sapi-vac-main-ref-patch-001" />
+            </when>
+
+            <!-- DELETE /api/v1/employee/substitutes/{id} -->
+            <when expression="#[attributes.method == 'DELETE' and ((attributes.requestPath matches /\/api\/v1\/employee\/substitutes\/[^\/]+/) != false)]">
+                <set-variable variableName="substituteId"
+                    value="#[(attributes.requestPath splitBy '/') [-1]]"
+                    doc:name="Extract id from path" doc:id="sapi-vac-main-extract-id-delete-001" />
+                <flow-ref name="sapi-delete-substitute-flow" doc:name="→ Delete Substitute" doc:id="sapi-vac-main-ref-delete-001" />
+            </when>
+
+            <!-- GET /api/v1/catalog/reasons -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/catalog\/reasons\/?/) != false)]">
+                <flow-ref name="sapi-get-motivos-vacaciones-flow" doc:name="→ Get Motivos Vacaciones" doc:id="sapi-vac-main-ref-motivos-001" />
+            </when>
+
+            <!-- POST /api/v1/additional-days/log -->
+            <when expression="#[attributes.method == 'POST' and ((attributes.requestPath matches /\/api\/v1\/additional-days\/log\/?/) != false)]">
+                <flow-ref name="sapi-post-additional-days-log-flow" doc:name="→ Post Additional Days Log" doc:id="sapi-vac-main-ref-addlog-001" />
+            </when>
+
+            <!-- POST /api/v1/additional-days/outbox
+                 Dead Letter Safety Net: guarda en outbox cuando la VM Queue agotó reintentos.
+                 Debe ir ANTES del router de history para evitar colisión de regex. -->
+            <when expression="#[attributes.method == 'POST' and ((attributes.requestPath matches /\/api\/v1\/additional-days\/outbox\/?/) != false)]">
+                <flow-ref name="sapi-post-additional-days-outbox-flow" doc:name="→ Post Additional Days Outbox" doc:id="sapi-vac-main-ref-outbox-001" />
+            </when>
+
+            <!-- GET /api/v1/additional-days/today?numEmpleado=X
+                 Guard PARTE 22: ¿ya hubo asignación de días adicionales HOY (día MX) para esa persona?
+                 Patrón: /additional-days/today (sin segmento extra; no colisiona con /history/) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/additional-days\/today\/?/) != false)]">
+                <set-variable variableName="numEmpleado"
+                    value="#[attributes.queryParams.numEmpleado default '']"
+                    doc:name="Extract numEmpleado" doc:id="sapi-vac-main-extract-numemp-today-001" />
+                <flow-ref name="sapi-get-additional-days-today-flow" doc:name="→ Get Additional Days Today" doc:id="sapi-vac-main-ref-today-001" />
+            </when>
+
+            <!-- GET /api/v1/additional-days/history/{personId}?year=YYYY
+                 Retorna histórico anual de días adicionales asignados a un empleado.
+                 Patrón: /additional-days/history/ seguido de un segmento (personId) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /\/api\/v1\/additional-days\/history\/[^\/]+/) != false)]">
+                <set-variable variableName="personId"
+                    value="#[(attributes.requestPath splitBy '/') [-1]]"
+                    doc:name="Extract personId from path" doc:id="sapi-vac-main-extract-pid-addhist-001" />
+                <set-variable variableName="anio"
+                    value="#[attributes.queryParams.year default null]"
+                    doc:name="Extract year query param" doc:id="sapi-vac-main-extract-year-addhist-001" />
+                <flow-ref name="sapi-get-additional-days-history-flow" doc:name="→ Get Additional Days History" doc:id="sapi-vac-main-ref-addhist-001" />
+            </when>
+
+            <!-- POST /api/v1/devices -->
+            <when expression="#[attributes.method == 'POST' and ((attributes.requestPath matches /\/api\/v1\/devices\/?/) != false)]">
+                <flow-ref name="sapi-post-device-flow" doc:name="→ Post Device" doc:id="sapi-vac-main-ref-device-001" />
+            </when>
+
+            <!-- GET /api/v1/security/substitutions?personId= (suplencias vigentes; lo usa bapi para autorizar) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/security\/substitutions\/?$/) != false)]">
+                <flow-ref name="sapi-get-active-substitutions-flow" doc:name="→ Get Active Substitutions" doc:id="sapi-vac-main-ref-sec-subs-001" />
+            </when>
+
+            <!-- GET /api/v1/portal/permissions?rol= (lista de registros activos) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/portal\/permissions\/?$/) != false)]">
+                <flow-ref name="sapi-get-portal-permissions-list-flow" doc:name="→ Get Portal Permissions List" doc:id="sapi-vac-main-ref-perm-list-001" />
+            </when>
+
+            <!-- GET /api/v1/portal/permissions/{numEmpleado} (acceso efectivo) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/portal\/permissions\/[^\/]+\/?$/) != false)]">
+                <set-variable variableName="portalNumEmpleado"
+                    value="#[(attributes.requestPath splitBy '/') filter (!isEmpty($)) then $[-1]]"
+                    doc:name="Extract numEmpleado from path" doc:id="sapi-vac-main-extract-perm-get-001" />
+                <flow-ref name="sapi-get-portal-permission-flow" doc:name="→ Get Portal Permission" doc:id="sapi-vac-main-ref-perm-get-001" />
+            </when>
+
+            <!-- PUT /api/v1/portal/permissions/{numEmpleado} (alta / actualización) -->
+            <when expression="#[attributes.method == 'PUT' and ((attributes.requestPath matches /^\/api\/v1\/portal\/permissions\/[^\/]+\/?$/) != false)]">
+                <set-variable variableName="portalNumEmpleado"
+                    value="#[(attributes.requestPath splitBy '/') filter (!isEmpty($)) then $[-1]]"
+                    doc:name="Extract numEmpleado from path" doc:id="sapi-vac-main-extract-perm-put-001" />
+                <flow-ref name="sapi-put-portal-permission-flow" doc:name="→ Put Portal Permission" doc:id="sapi-vac-main-ref-perm-put-001" />
+            </when>
+
+            <!-- DELETE /api/v1/portal/permissions/{numEmpleado} (baja lógica) -->
+            <when expression="#[attributes.method == 'DELETE' and ((attributes.requestPath matches /^\/api\/v1\/portal\/permissions\/[^\/]+\/?$/) != false)]">
+                <set-variable variableName="portalNumEmpleado"
+                    value="#[(attributes.requestPath splitBy '/') filter (!isEmpty($)) then $[-1]]"
+                    doc:name="Extract numEmpleado from path" doc:id="sapi-vac-main-extract-perm-del-001" />
+                <flow-ref name="sapi-delete-portal-permission-flow" doc:name="→ Delete Portal Permission" doc:id="sapi-vac-main-ref-perm-del-001" />
+            </when>
+
+            <!-- GET /api/v1/guidelines/metadata (Lineamientos, sin contenido) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/guidelines\/metadata\/?$/) != false)]">
+                <flow-ref name="sapi-get-guidelines-metadata-flow" doc:name="→ Get Guidelines Metadata" doc:id="sapi-vac-main-ref-guide-meta-001" />
+            </when>
+
+            <!-- GET /api/v1/guidelines (PDF) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/guidelines\/?$/) != false)]">
+                <flow-ref name="sapi-get-guidelines-file-flow" doc:name="→ Get Guidelines PDF" doc:id="sapi-vac-main-ref-guide-file-001" />
+            </when>
+
+            <!-- PUT /api/v1/guidelines (sube nueva versión; If-Match) -->
+            <when expression="#[attributes.method == 'PUT' and ((attributes.requestPath matches /^\/api\/v1\/guidelines\/?$/) != false)]">
+                <flow-ref name="sapi-put-guidelines-flow" doc:name="→ Put Guidelines" doc:id="sapi-vac-main-ref-guide-put-001" />
+            </when>
+
+            <!-- 404 — Ruta no soportada -->
+            <otherwise>
+                <ee:transform doc:name="Transform 404 Not Found" doc:id="sapi-vac-main-404-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-002",
+        "code": 4002,
+        "title": "NOT_FOUND",
+        "message": "El recurso solicitado no existe.",
+        "description": "No se encontró ruta para " ++ attributes.method ++ " " ++ attributes.requestPath
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-propagate type="APP:NOT_FOUND" doc:name="On Error Not Found" doc:id="sapi-vac-main-eh-nf-001">
+                <logger level="ERROR" doc:id="sapi-vac-main-eh-nf-log-001"
+                    message="#['Not Found | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                <ee:transform doc:name="Transform 404" doc:id="sapi-vac-main-eh-nf-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-002",
+        "code": 4002,
+        "title": "NOT_FOUND",
+        "message": "Registro no encontrado.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:name="On Error Connectivity" doc:id="sapi-vac-main-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="sapi-vac-main-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-008",
+        "code": 4008,
+        "title": "SERVICE_UNAVAILABLE",
+        "message": "No es posible conectar con la base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:DB_ERROR" doc:name="On Error DB" doc:id="sapi-vac-main-eh-db-001">
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-main-eh-db-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-010",
+        "code": 4010,
+        "title": "DB_ERROR",
+        "message": "Error al ejecutar la consulta en base de datos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <!-- Validaciones de los subflujos (ej. falta personId al guardar suplente): 400, antes caian en 500 -->
+            <on-error-propagate type="APP:VALIDATION_ERROR" doc:name="On Error Validation" doc:id="sapi-vac-main-eh-val-001">
+                <ee:transform doc:name="Transform 400" doc:id="sapi-vac-main-eh-val-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-001",
+        "code": 4001,
+        "title": "BAD_REQUEST",
+        "message": "Faltan campos requeridos o contienen valores inválidos.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[400]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <!-- Lineamientos: la versión enviada en If-Match ya no es la vigente → 412 -->
+            <on-error-propagate type="APP:PRECONDITION_FAILED" doc:name="On Error Precondition" doc:id="sapi-vac-main-eh-412-001">
+                <ee:transform doc:name="Transform 412" doc:id="sapi-vac-main-eh-412-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-014",
+        "code": 4014,
+        "title": "PRECONDITION_FAILED",
+        "message": error.description default "El documento fue actualizado por otra persona.",
+        "description": "Versión desactualizada."
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[412]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <!-- Suplente ya registrado y activo para el gerente: 409, antes caia en 500 -->
+            <on-error-propagate type="APP:DUPLICATE_SUBSTITUTE" doc:name="On Error Duplicate" doc:id="sapi-vac-main-eh-dup-001">
+                <ee:transform doc:name="Transform 409" doc:id="sapi-vac-main-eh-dup-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-011",
+        "code": 4011,
+        "title": "DUPLICATE_SUBSTITUTE",
+        "message": "El suplente ya se encuentra registrado para este gerente.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true"
+                doc:name="On Error General" doc:id="sapi-vac-main-eh-gen-001">
+                <logger level="ERROR" doc:id="sapi-vac-main-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="sapi-vac-main-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-500",
+        "code": 5000,
+        "title": "INTERNAL_SERVER_ERROR",
+        "message": "Ocurrió un error inesperado.",
+        "description": error.description
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

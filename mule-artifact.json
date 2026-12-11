@@ -1,0 +1,17 @@
+{
+  "minMuleVersion": "4.9.0",
+  "javaSpecificationVersions": [
+    "17"
+  ],
+  "secureProperties": [
+    "mule.key",
+    "db.user",
+    "db.password",
+    "smtp.username",
+    "smtp.password",
+    "firebase.credentials.parte1",
+    "firebase.credentials.parte2",
+    "firebase.credentials.parte3",
+    "firebase.credentials.parte4"
+  ]
+}

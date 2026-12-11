@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - GET /api/v1/additional-days/history/{personId}?year=YYYY
+        Retorna el histórico anual de días adicionales asignados a un empleado.
+
+        Query Strategy:
+          - Filtra por num_empleado + anio (índice compuesto idx_log_dias_adicionales_empleado_anio)
+          - Si year no se envía, usa el año actual (EXTRACT(YEAR FROM NOW()))
+          - Agrupa por anio para retornar el total del año solicitado
+          - num_adicionalesagregadas = SUM(num_adicionales) del año actual
+          - historico = detalle de cada asignación del año (para el gerente)
+
+        Usado por:
+          - BAPI get-vacation-details.xml (rol MANAGER) → num_adicionalesagregadas
+          - BAPI get-additional-days-history.xml → proxy completo
+          - XAPI get-vacation-summary.xml → num_adicionalesagregadas en summary
+    -->
+    <flow name="sapi-get-additional-days-history-flow" doc:id="sapi-vac-addhist-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-addhist-log-001"
+            message="#['Executing | ' ++ flow.name ++ ' | personId=' ++ (vars.personId default '') ++ ' | year=' ++ (vars.anio default 'current')]" />
+
+        <try doc:name="Try DB Queries" doc:id="sapi-vac-addhist-try-001">
+
+            <!-- Total de días adicionales del empleado en el año solicitado -->
+            <db:select doc:name="SELECT SUM adicionales por año" doc:id="sapi-vac-addhist-sum-001"
+                config-ref="PostgreSQL_Config"
+                target="totalAnioResult">
+                <db:sql><![CDATA[
+SELECT
+    COALESCE(SUM(num_adicionales), 0)  AS total_adicionales,
+    COUNT(*)                            AS num_asignaciones,
+    MAX(fecha)                          AS ultima_asignacion,
+    COALESCE(:anio, EXTRACT(YEAR FROM NOW())::SMALLINT) AS anio_consultado
+FROM log_dias_adicionales
+WHERE num_empleado = :personId
+  AND anio = COALESCE(:anio, EXTRACT(YEAR FROM NOW())::SMALLINT)
+                ]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId,
+    "anio"     : if (vars.anio != null and vars.anio != "") vars.anio as Number else null
+}]]]></db:input-parameters>
+            </db:select>
+
+            <!-- Detalle de cada asignación del año: para vista del gerente -->
+            <db:select doc:name="SELECT detalle asignaciones del año" doc:id="sapi-vac-addhist-detail-001"
+                config-ref="PostgreSQL_Config"
+                target="detalleAnioResult">
+                <db:sql><![CDATA[
+SELECT
+    lda.id,
+    lda.num_gerente,
+    lda.num_adicionales,
+    lda.idu_motivo,
+    lda.des_otromotivo,
+    lda.fecha,
+    lda.anio,
+    lda.correlation_id,
+    cm.nom_motivo AS des_motivo
+FROM log_dias_adicionales lda
+LEFT JOIN cat_motivos_vacaciones cm ON cm.idu_motivo = lda.idu_motivo
+WHERE lda.num_empleado = :personId
+  AND lda.anio = COALESCE(:anio, EXTRACT(YEAR FROM NOW())::SMALLINT)
+ORDER BY lda.fecha DESC
+LIMIT 200
+                ]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId,
+    "anio"     : if (vars.anio != null and vars.anio != "") vars.anio as Number else null
+}]]]></db:input-parameters>
+            </db:select>
+
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Database query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Transform Response" doc:id="sapi-vac-addhist-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+
+var totalRow  = vars.totalAnioResult[0]
+var detalle   = vars.detalleAnioResult default []
+
+var totalAdicionales = (totalRow.total_adicionales default 0) as Number
+var numAsignaciones  = (totalRow.num_asignaciones  default 0) as Number
+var ultimaAsignacion = totalRow.ultima_asignacion  default null
+var anioConsultado   = (totalRow.anio_consultado   default 0) as Number
+
+---
+{
+    // Clave principal: total de días adicionales asignados en el año
+    "num_adicionalesagregadas" : totalAdicionales,
+    "anio"                     : anioConsultado,
+    "num_asignaciones"         : numAsignaciones,
+    "ultima_asignacion"        : if (ultimaAsignacion != null) ultimaAsignacion as String else null,
+
+    // Detalle de cada asignación (para vista del gerente)
+    "historico": detalle map (row) -> {
+        "id"              : row.id,
+        "num_gerente"     : row.num_gerente default "",
+        "num_adicionales" : (row.num_adicionales default 0) as Number,
+        "idu_motivo"      : row.idu_motivo default null,
+        "des_motivo"      : row.des_motivo default "",
+        "des_otromotivo"  : row.des_otromotivo default "",
+        "fecha"           : row.fecha as String default "",
+        "anio"            : (row.anio default 0) as Number
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Deserializar payload antes del logger para evitar UnableToInferOutputTypeException -->
+        <ee:transform doc:name="Save Response to Var" doc:id="sapi-vac-addhist-save-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="sapiAddhist"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-addhist-log-002"
+            message="#['Completed | ' ++ flow.name ++ ' | num_adicionalesagregadas=' ++ (vars.sapiAddhist.num_adicionalesagregadas default 0) as String]" />
+    </flow>
+</mule>

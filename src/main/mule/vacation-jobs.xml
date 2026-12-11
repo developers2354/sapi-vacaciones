@@ -1,0 +1,394 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI-VACACIONES - Vacation Action Jobs (PostgreSQL)
+        ====================================================
+        POST   /api/v1/vacation-jobs          → Insertar job (status=PROCESSING)
+        PATCH  /api/v1/vacation-jobs/{jobId}  → Actualizar status del job (SUCCESS|FAILED)
+        GET    /api/v1/vacation-jobs/{jobId}  → Consultar status del job (polling)
+    -->
+
+    <!-- ============================================================
+         POST /api/v1/vacation-jobs
+         Crea un nuevo job de acción de vacaciones en PostgreSQL.
+         Body: { jobId, absenceId, personId, action }
+         ============================================================ -->
+    <flow name="sapi-post-vacation-job-flow" doc:id="sapi-vac-job-post-flow-001">
+
+        <http:listener
+            path="/api/v1/vacation-jobs"
+            allowedMethods="POST"
+            config-ref="api-httpListenerConfig"
+            doc:name="POST Vacation Job Listener"
+            doc:id="sapi-vac-job-post-listener-001">
+            <http:response statusCode="201">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-vac-job-post-start-001" />
+
+        <set-variable variableName="jobPayload" value="#[%dw 2.0 output application/java --- payload]"
+            doc:name="Save Job Payload" doc:id="sapi-vac-job-post-var-001" />
+
+        <try doc:name="Try DB Insert Job" doc:id="sapi-vac-job-post-try-001">
+            <db:insert doc:name="INSERT log_vacation_action_jobs"
+                doc:id="sapi-vac-job-post-insert-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[INSERT INTO log_vacation_action_jobs
+    (job_id, absence_id, person_id, manager_person_id, action, status, message, employee_person_id, autorizo, created_at, updated_at, expires_at)
+VALUES
+    (:jobId, :absenceId, :personId, :managerPersonId, :action, 'PROCESSING',
+     'Solicitud de autorización en proceso. Oracle HCM está procesando la acción.',
+     :employeePersonId, :autorizo, NOW(), NOW(), NOW() + INTERVAL '1 year')]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "jobId"            : vars.jobPayload.jobId            default "",
+    "absenceId"        : vars.jobPayload.absenceId        default "",
+    "personId"         : vars.jobPayload.personId         default "",
+    "managerPersonId"  : vars.jobPayload.personId         default null,
+    "action"           : upper(vars.jobPayload.action     default ""),
+    "employeePersonId" : vars.jobPayload.employeePersonId default null,
+    "autorizo"         : vars.jobPayload.autorizo         default null
+}]]]></db:input-parameters>
+            </db:insert>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Error inserting job: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 201" doc:id="sapi-vac-job-post-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        jobId   : vars.jobPayload.jobId default "",
+        status  : "PROCESSING",
+        message : "Solicitud de autorización en proceso. Oracle HCM está procesando la acción."
+    },
+    meta: {
+        status       : "CREATED",
+        time_elapsed : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-job-post-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | jobId=" ++ (vars.jobPayload.jobId default "")]' />
+    </flow>
+
+    <!-- ============================================================
+         PATCH /api/v1/vacation-jobs/{jobId}
+         Actualiza el status de un job (SUCCESS o FAILED).
+         Body: { status, message, errorDetail }
+         ============================================================ -->
+    <flow name="sapi-patch-vacation-job-flow" doc:id="sapi-vac-job-patch-flow-001">
+
+        <http:listener
+            path="/api/v1/vacation-jobs/{jobId}"
+            allowedMethods="PATCH"
+            config-ref="api-httpListenerConfig"
+            doc:name="PATCH Vacation Job Listener"
+            doc:id="sapi-vac-job-patch-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-vac-job-patch-start-001" />
+
+        <set-variable variableName="jobId" value="#[attributes.uriParams.jobId]"
+            doc:name="Set jobId" doc:id="sapi-vac-job-patch-var-jobid-001" />
+
+        <set-variable variableName="updatePayload" value="#[%dw 2.0 output application/java --- payload]"
+            doc:name="Save Update Payload" doc:id="sapi-vac-job-patch-var-payload-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-job-patch-log-001"
+            message='#["Executing | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | status=" ++ (vars.updatePayload.status default "")]' />
+
+        <try doc:name="Try DB Update Job" doc:id="sapi-vac-job-patch-try-001">
+            <db:update doc:name="UPDATE log_vacation_action_jobs"
+                doc:id="sapi-vac-job-patch-update-001"
+                config-ref="PostgreSQL_Config"
+                target="rowsAffected">
+                <db:sql><![CDATA[UPDATE log_vacation_action_jobs
+SET
+    status       = :status,
+    message      = :message,
+    error_detail = :errorDetail,
+    updated_at   = NOW()
+WHERE job_id = :jobId]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "jobId"       : vars.jobId,
+    "status"      : upper(vars.updatePayload.status default "SUCCESS"),
+    "message"     : vars.updatePayload.message default "Acción ejecutada correctamente",
+    "errorDetail" : vars.updatePayload.errorDetail default null
+}]]]></db:input-parameters>
+            </db:update>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION">
+                    <raise-error type="APP:DB_ERROR"
+                        description="#['Error updating job: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 200" doc:id="sapi-vac-job-patch-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        jobId   : vars.jobId,
+        status  : upper(vars.updatePayload.status default "SUCCESS"),
+        message : vars.updatePayload.message default "Acción ejecutada correctamente"
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-job-patch-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | status=" ++ (vars.updatePayload.status default "")]' />
+    </flow>
+
+    <!-- ============================================================
+         GET /api/v1/vacation-jobs/{jobId}
+         Consulta el status de un job (polling desde la app vía XAPI).
+         ============================================================ -->
+    <flow name="sapi-get-vacation-job-flow" doc:id="sapi-vac-job-get-flow-001">
+
+        <http:listener
+            path="/api/v1/vacation-jobs/{jobId}"
+            allowedMethods="GET"
+            config-ref="api-httpListenerConfig"
+            doc:name="GET Vacation Job Listener"
+            doc:id="sapi-vac-job-get-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-vac-job-get-start-001" />
+
+        <set-variable variableName="jobId" value="#[attributes.uriParams.jobId]"
+            doc:name="Set jobId" doc:id="sapi-vac-job-get-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-job-get-log-001"
+            message='#["Executing | " ++ flow.name ++ " | jobId=" ++ vars.jobId]' />
+
+        <try doc:name="Try DB Select Job" doc:id="sapi-vac-job-get-try-001">
+            <db:select doc:name="SELECT log_vacation_action_jobs"
+                doc:id="sapi-vac-job-get-select-001"
+                config-ref="PostgreSQL_Config"
+                target="jobResult">
+                <db:sql><![CDATA[SELECT job_id, absence_id, person_id, action, status, message, error_detail,
+       created_at, updated_at, expires_at
+FROM log_vacation_action_jobs
+WHERE job_id = :jobId
+  AND expires_at > NOW()
+LIMIT 1]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "jobId": vars.jobId }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Si no existe el job → 404 -->
+        <choice doc:name="Job Found?" doc:id="sapi-vac-job-get-choice-001">
+            <when expression="#[sizeOf(vars.jobResult default []) == 0]">
+                <set-variable variableName="httpStatus" value="404"
+                    doc:name="Set 404" doc:id="sapi-vac-job-get-404-var-001" />
+                <ee:transform doc:name="Format 404" doc:id="sapi-vac-job-get-404-transform-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        jobId   : vars.jobId,
+        status  : "NOT_FOUND",
+        message : "El job no existe o ha expirado."
+    },
+    meta: {
+        status        : "NOT_FOUND",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <raise-error type="APP:NOT_FOUND" description="Job not found or expired" />
+            </when>
+            <otherwise>
+                <ee:transform doc:name="Format Response 200" doc:id="sapi-vac-job-get-transform-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var job = vars.jobResult[0]
+---
+{
+    data: {
+        jobId      : job.job_id    default "",
+        absenceId  : job.absence_id default "",
+        personId   : job.person_id  default "",
+        action     : job.action     default "",
+        status     : job.status     default "PROCESSING",
+        message    : job.message    default "",
+        errorDetail: job.error_detail default null,
+        createdAt  : job.created_at as String default "",
+        updatedAt  : job.updated_at as String default ""
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-job-get-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | status=" ++ ((vars.jobResult[0].status default "NOT_FOUND") as String)]' />
+    </flow>
+
+    <!-- ============================================================
+         GET /api/v1/vacation-authorizers?employeePersonId=X
+         Devuelve, por cada ausencia del empleado, quién la autorizó/rechazó
+         (campo autorizo). Usado por BAPI get-vacation-summary para pintar la
+         key "autorizo" en cada periodo. Batch: una sola query por empleado.
+         Path distinto de /vacation-jobs/{jobId} para no colisionar con el param.
+         ============================================================ -->
+    <flow name="sapi-get-vacation-authorizers-flow" doc:id="sapi-vac-authorizers-flow-001">
+
+        <http:listener
+            path="/api/v1/vacation-authorizers"
+            allowedMethods="GET"
+            config-ref="api-httpListenerConfig"
+            doc:name="GET Vacation Authorizers Listener"
+            doc:id="sapi-vac-authorizers-listener-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-vac-authorizers-start-001" />
+
+        <set-variable variableName="employeePersonId" value="#[attributes.queryParams.employeePersonId default '']"
+            doc:name="Set employeePersonId" doc:id="sapi-vac-authorizers-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-authorizers-log-001"
+            message='#["Executing | " ++ flow.name ++ " | employeePersonId=" ++ (vars.employeePersonId default "")]' />
+
+        <try doc:name="Try DB Select Authorizers" doc:id="sapi-vac-authorizers-try-001">
+            <db:select doc:name="SELECT authorizers"
+                doc:id="sapi-vac-authorizers-select-001"
+                config-ref="PostgreSQL_Config"
+                target="authResult">
+                <db:sql><![CDATA[SELECT DISTINCT ON (absence_id) absence_id, autorizo, action, status
+FROM log_vacation_action_jobs
+WHERE employee_person_id = :employeePersonId AND autorizo IS NOT NULL
+ORDER BY absence_id, updated_at DESC]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{ "employeePersonId": vars.employeePersonId }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-continue type="ANY" doc:name="Default empty authorizers" doc:id="sapi-vac-authorizers-err-001">
+                    <logger level="WARN" doc:name="Warn Authorizers Failed"
+                        message='#["WARN | " ++ flow.name ++ " | authorizers query failed | employeePersonId=" ++ (vars.employeePersonId default "?") ++ " | error=" ++ (error.description default "")]' />
+                    <set-variable variableName="authResult" value="#[[]]" doc:name="Empty authResult" doc:id="sapi-vac-authorizers-empty-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Response 200" doc:id="sapi-vac-authorizers-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        response: (vars.authResult default []) map (row) -> {
+            absenceId: row.absence_id as String default "",
+            autorizo:  row.autorizo   default "",
+            action:    row.action     default "",
+            status:    row.status     default ""
+        }
+    },
+    meta: {
+        status        : "SUCCESS",
+        count         : sizeOf(vars.authResult default []),
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-authorizers-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | employeePersonId=" ++ (vars.employeePersonId default "") ++ " | count=" ++ (sizeOf(vars.authResult default []) as String)]' />
+    </flow>
+
+</mule>

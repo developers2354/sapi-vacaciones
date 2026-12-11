@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - GET /api/v1/catalog/reasons
+        Retorna el catálogo de motivos de vacaciones activos desde PostgreSQL.
+        Tabla: cat_motivos_vacaciones (idu_motivo, nom_motivo, opc_activo)
+    -->
+    <flow name="sapi-get-motivos-vacaciones-flow" doc:id="sapi-vac-motivos-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-motivos-log-001"
+            message="#['Executing | ' ++ flow.name]" />
+
+        <try doc:name="Try DB Select" doc:id="sapi-vac-motivos-try-001">
+            <db:select doc:name="SELECT cat_motivos_vacaciones"
+                doc:id="sapi-vac-motivos-select-001"
+                config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT idu_motivo, nom_motivo
+FROM cat_motivos_vacaciones
+WHERE opc_activo = true
+ORDER BY idu_motivo ASC]]></db:sql>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Database connectivity error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Transform Response" doc:id="sapi-vac-motivos-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload map (row) -> {
+    id: row.idu_motivo,
+    nombre: row.nom_motivo
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-vac-motivos-log-002"
+            message="#[output application/java --- 'Completed | ' ++ flow.name ++ ' | records=' ++ sizeOf(payload) as String]" />
+    </flow>
+</mule>

@@ -1,0 +1,11 @@
+# Propiedades NO sensibles especificas de este entorno.
+# (Las comunes van en common.yaml; las sensibles en config/secured/.)
+# El api.id de API Manager se inyecta como variable de entrada en el deploy: -Dapi.id=<ID>.
+
+# --- Notificaciones hacia afuera: DESACTIVADAS por petición (reactivar antes de QA/prod) ---
+notifications:
+  email:
+    enabled: "false"
+    allowedDomains: "coppel.com,bancoppel.com,bancoppel.io,afore.com,afore.io"
+  push:
+    enabled: "false"

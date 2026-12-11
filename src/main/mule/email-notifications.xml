@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:email="http://www.mulesoft.org/schema/mule/email"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/email http://www.mulesoft.org/schema/mule/email/current/mule-email.xsd">
+
+    <!--
+        Endpoint interno fire-and-forget. No crea outbox ni reintenta.
+        Valida el contrato y responde 202 antes de que termine la conexión SMTP.
+    -->
+    <flow name="sapi-post-email-notification-flow" doc:id="sapi-email-flow-001">
+        <http:listener path="/api/v1/email-notifications" allowedMethods="POST"
+            config-ref="api-httpListenerConfig" doc:name="POST Email Notification" doc:id="sapi-email-listener-001">
+            <http:response statusCode="#[vars.httpStatus default 202]">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json; charset=UTF-8"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json; charset=UTF-8"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="emailRequest" value="#[payload]" doc:name="Save Email Request" doc:id="sapi-email-save-001" />
+        <set-variable variableName="emailStartedAt" value="#[(now() as DateTime)]" doc:name="Set Start Date" doc:id="sapi-email-start-001" />
+
+        <ee:transform doc:name="Validate and Render Email" doc:id="sapi-email-render-001">
+            <ee:variables>
+                <ee:set-variable variableName="emailPrepared"><![CDATA[%dw 2.0
+output application/java
+fun text(value) = trim((value default "") as String)
+var request = vars.emailRequest default {}
+var eventType = upper(text(request.eventType))
+var allowed = ["VACATION_APPROVED", "VACATION_REJECTED", "VACATION_REQUESTED", "VACATION_CANCELLED"]
+var recipient = request.recipient default {}
+var vacation = request.vacation default {}
+var recipientName = text(recipient.name)
+var recipientEmail = text(recipient.email)
+var configuredTestRecipient = text(p("secure::smtp.testRecipient"))
+var employeeName = text(vacation.employeeName)
+var commentsRaw = text(vacation.comments)
+var comments = if (isEmpty(commentsRaw)) "Sin comentarios proporcionados" else (commentsRaw replace /[.\s]+$/ with "")
+var previousStatus = upper(text(vacation.previousStatus))
+var releasedDaysLabel = if (["APPROVED", "SCHEDULED"] contains previousStatus) "autorizados" else "seleccionados"
+var validEvent = allowed contains eventType
+var requiredFieldsPresent = not isEmpty(text(request.eventId))
+    and not isEmpty(text(request.absenceId))
+    and not isEmpty(text(recipient.personId))
+    and not isEmpty(recipientName)
+    and not isEmpty(employeeName)
+    and not isEmpty(text(vacation.startDate))
+    and not isEmpty(text(vacation.endDate))
+    and not isEmpty(text(vacation.totalDays))
+var validFormat = recipientEmail matches /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+var noInbox = recipientEmail matches /^[A-Za-z][0-9]{8}@.*$/
+// Interruptor global (config notifications.email.enabled): "false" = no se envía ningún correo
+var emailEnabled = lower(text(p("notifications.email.enabled"))) == "true"
+// Seguridad: solo dominios corporativos (notifications.email.allowedDomains), así el endpoint no sirve para mandar correo a terceros
+var allowedDomains = (text(p("notifications.email.allowedDomains")) splitBy ",") map lower(trim($)) filter !isEmpty($)
+var recipientDomain = lower((recipientEmail splitBy "@")[-1] default "")
+var allowedDomain = allowedDomains contains recipientDomain
+var canSend = emailEnabled and validFormat and allowedDomain and not noInbox
+var validTestRecipient = configuredTestRecipient matches /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+var deliveryEmail = if (validTestRecipient) configuredTestRecipient else recipientEmail
+var subject = eventType match {
+    case "VACATION_APPROVED" -> "Autorización de solicitud de vacaciones - " ++ employeeName
+    case "VACATION_REJECTED" -> "Rechazo de solicitud de vacaciones - " ++ employeeName
+    case "VACATION_REQUESTED" -> "Nueva solicitud de vacaciones - " ++ employeeName
+    case "VACATION_CANCELLED" -> "Cancelación de solicitud de vacaciones - " ++ employeeName
+    else -> ""
+}
+var body = eventType match {
+    case "VACATION_APPROVED" -> [
+        "Hola " ++ employeeName ++ ",",
+        "",
+        "Tu solicitud de vacaciones ha sido autorizada.",
+        "",
+        "Los detalles de tu solicitud son los siguientes:",
+        "Fecha de inicio: " ++ text(vacation.startDate),
+        "Fecha de término: " ++ text(vacation.endDate),
+        "Total de días: " ++ text(vacation.totalDays),
+        "",
+        "Te recordamos verificar que las fechas coincidan con lo solicitado. En caso de detectar alguna inconsistencia, favor de reportarlo a Mesa de Servicio.",
+        "",
+        "Saludos."
+    ] joinBy "\n"
+    case "VACATION_REJECTED" -> [
+        "Hola " ++ employeeName ++ ",",
+        "",
+        "Tu solicitud de vacaciones para el periodo de " ++ text(vacation.startDate) ++ " al " ++ text(vacation.endDate) ++ " no ha sido autorizada en esta ocasión.",
+        "",
+        "El motivo de esta decisión es: " ++ comments ++ ".",
+        "",
+        "Te invitamos a ponerte en contacto con tu jefe directo o suplente para revisar los motivos y, en caso de ser necesario, acordar nuevas fechas.",
+        "",
+        "Saludos."
+    ] joinBy "\n"
+    case "VACATION_REQUESTED" -> [
+        "Hola " ++ recipientName ++ ",",
+        "",
+        "Te informamos que " ++ employeeName ++ " ha registrado una nueva solicitud de vacaciones.",
+        "",
+        "A continuación, los detalles para tu revisión:",
+        "Colaborador: " ++ employeeName,
+        "Fecha de inicio: " ++ text(vacation.startDate),
+        "Fecha de término: " ++ text(vacation.endDate),
+        "Total de días: " ++ text(vacation.totalDays),
+        "",
+        "Te invitamos a ingresar al sistema de vacaciones o Colaborapp para revisar y proceder con la autorización o rechazo de esta solicitud.",
+        "",
+        "Saludos."
+    ] joinBy "\n"
+    case "VACATION_CANCELLED" -> [
+        "Hola " ++ recipientName ++ ",",
+        "",
+        "Te informamos que " ++ employeeName ++ " ha cancelado su solicitud de vacaciones para el periodo de " ++ text(vacation.startDate) ++ " al " ++ text(vacation.endDate) ++ ".",
+        "",
+        "Debido a esta cancelación, los días previamente " ++ releasedDaysLabel ++ " han sido liberados automáticamente.",
+        "",
+        "No se requiere ninguna acción adicional de tu parte por este movimiento.",
+        "",
+        "Saludos."
+    ] joinBy "\n"
+    else -> ""
+}
+---
+{
+    validRequest: validEvent and requiredFieldsPresent,
+    canSend: canSend,
+    eventType: eventType,
+    eventId: text(request.eventId),
+    recipientEmail: deliveryEmail,
+    testRedirected: validTestRecipient,
+    subject: subject,
+    body: body,
+    validationMessage:
+        if (not validEvent) "eventType no permitido."
+        else if (not requiredFieldsPresent) "Faltan campos obligatorios del evento, destinatario o vacaciones."
+        else if (not emailEnabled) "Envío de correos desactivado (notifications.email.enabled=false)."
+        else if (not validFormat) "El destinatario no tiene un correo válido."
+        else if (not allowedDomain) "El dominio del destinatario no está permitido."
+        else if (noInbox) "El correo corresponde a una cuenta sin buzón."
+        else "OK"
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <choice doc:name="Valid Email Request" doc:id="sapi-email-choice-001">
+            <when expression="#[not vars.emailPrepared.validRequest]">
+                <set-variable variableName="httpStatus" value="#[400]" doc:name="Set 400" doc:id="sapi-email-status-400-001" />
+                <ee:transform doc:name="Format Validation Error" doc:id="sapi-email-error-response-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: { status: "REJECTED", eventId: vars.emailPrepared.eventId },
+    error: { id: "API-001", title: "BAD_REQUEST", message: vars.emailPrepared.validationMessage },
+    meta: { status: "ERROR", id_transaction: "vacaciones_v1_" ++ (correlationId as String default "") }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <set-variable variableName="httpStatus" value="#[202]" doc:name="Set 202" doc:id="sapi-email-status-202-001" />
+                <choice doc:name="Eligible Email" doc:id="sapi-email-eligible-001">
+                    <when expression="#[vars.emailPrepared.canSend]">
+                        <async doc:name="Async SMTP Send" doc:id="sapi-email-async-001">
+                            <try doc:name="Try SMTP Send" doc:id="sapi-email-try-send-001">
+                                <email:send config-ref="SMTP_Email_Config" subject="#[vars.emailPrepared.subject]" doc:name="Send Vacation Email" doc:id="sapi-email-send-001">
+                                    <email:to-addresses>
+                                        <email:to-address value="#[vars.emailPrepared.recipientEmail]" />
+                                    </email:to-addresses>
+                                    <email:body contentType="text/plain" encoding="UTF-8">
+                                        <email:content><![CDATA[#[vars.emailPrepared.body]]]></email:content>
+                                    </email:body>
+                                </email:send>
+                                <logger level="INFO" doc:name="Email Sent" doc:id="sapi-email-log-sent-001"
+                                    message="#['EMAIL SENT | eventId=' ++ vars.emailPrepared.eventId ++ ' | eventType=' ++ vars.emailPrepared.eventType ++ ' | testRedirected=' ++ ((vars.emailPrepared.testRedirected default false) as String)]" />
+                                <error-handler>
+                                    <on-error-continue type="ANY" doc:name="Ignore SMTP Error" doc:id="sapi-email-ignore-error-001">
+                                        <logger level="WARN" doc:name="SMTP Warning" doc:id="sapi-email-log-error-001"
+                                            message="#['EMAIL WARN | eventId=' ++ vars.emailPrepared.eventId ++ ' | eventType=' ++ vars.emailPrepared.eventType ++ ' | SMTP no disponible; no afecta el flujo principal.']" />
+                                    </on-error-continue>
+                                </error-handler>
+                            </try>
+                        </async>
+                    </when>
+                </choice>
+                <ee:transform doc:name="Format Accepted Response" doc:id="sapi-email-response-202-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var accepted = vars.emailPrepared.canSend default false
+---
+{
+    data: {
+        status: if (accepted) "ACCEPTED" else "SKIPPED",
+        eventId: vars.emailPrepared.eventId,
+        message: if (accepted) "Notificación de correo aceptada para envío asíncrono." else vars.emailPrepared.validationMessage
+    },
+    meta: {
+        status: if (accepted) "ACCEPTED" else "SUCCESS",
+        time_elapsed: (((now() as DateTime) - vars.emailStartedAt) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+    </flow>
+</mule>
