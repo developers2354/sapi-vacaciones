@@ -7,7 +7,8 @@
 -- portal, pero no ve Reportes / Bajas / Lineamientos (subir) / Permisos.
 --
 -- Matriz de acceso (la calcula sapi-vacaciones a partir de rol + puede_ver_bajas):
---   ADMIN_PERSONAL                        → REPORTS_READ, GUIDELINES_WRITE, TERMINATION_GRANTS_WRITE
+--   ADMIN_PERSONAL                        → REPORTS_READ, GUIDELINES_WRITE, TERMINATION_GRANTS_WRITE,
+--                                           FEATURE_FLAGS_WRITE
 --   cualquier rol con puede_ver_bajas     → + TERMINATIONS_READ
 -- =============================================================================
 
@@ -44,7 +45,9 @@ CREATE INDEX IF NOT EXISTS idx_portal_permisos_person_id ON public.portal_permis
 
 -- -----------------------------------------------------------------------------
 -- Alta del PRIMER administrador (manual, una sola vez). Desde el portal, este
--- usuario da de alta a los demás. Sustituir los valores y ejecutar:
+-- usuario da de alta a los demás (LIQUIDACIONES y también ADMIN_PERSONAL).
+-- El trigger de 11_portal_permisos_ultimo_admin.sql impide quedarse sin admins.
+-- Sustituir los valores y ejecutar:
 --
 -- INSERT INTO public.portal_permisos (num_empleado, person_id, nombre_persona, rol, puede_ver_bajas, otorgado_por)
 -- VALUES ('<NUM_EMPLEADO>', '<PERSON_ID>', '<NOMBRE>', 'ADMIN_PERSONAL', true, 'ALTA_INICIAL')

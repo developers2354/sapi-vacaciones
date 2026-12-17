@@ -3,7 +3,7 @@
 /**
  * Matriz de acceso del portal de administración (Fase 2).
  * Fuente: tabla public.portal_permisos (sql/08_portal_permisos.sql).
- *   ADMIN_PERSONAL                    → REPORTS_READ, GUIDELINES_WRITE, TERMINATION_GRANTS_WRITE
+ *   ADMIN_PERSONAL                    → REPORTS_READ, GUIDELINES_WRITE, TERMINATION_GRANTS_WRITE, FEATURE_FLAGS_WRITE
  *   cualquier rol con puede_ver_bajas → + TERMINATIONS_READ
  * Un registro inactivo (status = false) o inexistente no otorga nada.
  */
@@ -13,7 +13,7 @@ var ROLES = ["ADMIN_PERSONAL", "LIQUIDACIONES"]
 fun permissionsOf(row) =
     if (row == null or !((row.status default false) as Boolean)) []
     else
-        (if (row.rol == "ADMIN_PERSONAL") ["REPORTS_READ", "GUIDELINES_WRITE", "TERMINATION_GRANTS_WRITE"] else [])
+        (if (row.rol == "ADMIN_PERSONAL") ["REPORTS_READ", "GUIDELINES_WRITE", "TERMINATION_GRANTS_WRITE", "FEATURE_FLAGS_WRITE"] else [])
         ++ (if ((row.puede_ver_bajas default false) as Boolean) ["TERMINATIONS_READ"] else [])
 
 /** Formato público de un registro de portal_permisos. */

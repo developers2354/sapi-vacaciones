@@ -29,6 +29,9 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
           GET    /api/v1/guidelines/metadata               → sapi-get-guidelines-metadata-flow
           GET    /api/v1/guidelines                        → sapi-get-guidelines-file-flow
           PUT    /api/v1/guidelines                        → sapi-put-guidelines-flow
+          GET    /api/v1/feature-flags                     → sapi-get-feature-flags-flow
+          GET    /api/v1/feature-flags/{clave}             → sapi-get-feature-flag-flow
+          PUT    /api/v1/feature-flags/{clave}             → sapi-put-feature-flag-flow
     -->
     <flow name="sapi-vacaciones-main" doc:id="sapi-vac-main-flow-001">
         <http:listener
@@ -186,6 +189,27 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
                 <flow-ref name="sapi-put-guidelines-flow" doc:name="→ Put Guidelines" doc:id="sapi-vac-main-ref-guide-put-001" />
             </when>
 
+            <!-- GET /api/v1/feature-flags (funcionalidades del portal; bapi lo cachea 1 min) -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/feature-flags\/?$/) != false)]">
+                <flow-ref name="sapi-get-feature-flags-flow" doc:name="→ Get Feature Flags" doc:id="sapi-vac-main-ref-ff-list-001" />
+            </when>
+
+            <!-- GET /api/v1/feature-flags/{clave} -->
+            <when expression="#[attributes.method == 'GET' and ((attributes.requestPath matches /^\/api\/v1\/feature-flags\/[^\/]+\/?$/) != false)]">
+                <set-variable variableName="featureClave"
+                    value="#[upper((attributes.requestPath splitBy '/') filter (!isEmpty($)) then $[-1])]"
+                    doc:name="Extract clave from path" doc:id="sapi-vac-main-extract-ff-get-001" />
+                <flow-ref name="sapi-get-feature-flag-flow" doc:name="→ Get Feature Flag" doc:id="sapi-vac-main-ref-ff-get-001" />
+            </when>
+
+            <!-- PUT /api/v1/feature-flags/{clave} (prender / apagar) -->
+            <when expression="#[attributes.method == 'PUT' and ((attributes.requestPath matches /^\/api\/v1\/feature-flags\/[^\/]+\/?$/) != false)]">
+                <set-variable variableName="featureClave"
+                    value="#[upper((attributes.requestPath splitBy '/') filter (!isEmpty($)) then $[-1])]"
+                    doc:name="Extract clave from path" doc:id="sapi-vac-main-extract-ff-put-001" />
+                <flow-ref name="sapi-put-feature-flag-flow" doc:name="→ Put Feature Flag" doc:id="sapi-vac-main-ref-ff-put-001" />
+            </when>
+
             <!-- 404 — Ruta no soportada -->
             <otherwise>
                 <ee:transform doc:name="Transform 404 Not Found" doc:id="sapi-vac-main-404-001">
@@ -337,6 +361,32 @@ output application/json
                     </ee:message>
                     <ee:variables>
                         <ee:set-variable variableName="httpStatus"><![CDATA[412]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <!-- Portal: la operación dejaría sin administradores (trigger PORTAL_ULTIMO_ADMIN) → 409 -->
+            <on-error-propagate type="APP:CONFLICT" doc:name="On Error Conflict" doc:id="sapi-vac-main-eh-conflict-001">
+                <ee:transform doc:name="Transform 409" doc:id="sapi-vac-main-eh-conflict-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-015",
+        "code": 4015,
+        "title": "CONFLICT",
+        "message": error.description default "Conflicto con el estado actual.",
+        "description": "Conflicto con el estado actual."
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
                         <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
 output application/java
 ---

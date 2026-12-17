@@ -210,6 +210,29 @@ El SQL completo (2 ramas UNION ALL: por manager y por departamento) está en
 
 ---
 
+## 9. Portal · Funcionalidades (feature flags)
+**BD:** PostgreSQL · **Tablas:** `portal_feature_flags`, `portal_feature_flags_historial` · **App:** `sapi-vacaciones`
+(Script `12_portal_feature_flags.sql`; flujos `sapi-get-feature-flags-flow`, `sapi-get-feature-flag-flow`, `sapi-put-feature-flag-flow`.)
+```sql
+-- Listado (bapi lo cachea 1 min para /employee y para el bloqueo de RF22)
+SELECT clave, habilitado, descripcion, actualizado_por, updated_at FROM public.portal_feature_flags ORDER BY clave;
+-- Uno
+SELECT clave, habilitado, descripcion, actualizado_por, updated_at FROM public.portal_feature_flags WHERE clave = :clave;
+-- Prender / apagar (solo claves existentes; el trigger escribe el historial)
+UPDATE public.portal_feature_flags SET habilitado = :habilitado, actualizado_por = :actualizadoPor WHERE clave = :clave;
+```
+Claves: `DIAS_ADICIONALES` (RF22). Fila inexistente = apagada (bapi falla cerrado).
+
+---
+
+## 10. Permisos · protección del último administrador
+**BD:** PostgreSQL · **Tabla:** `portal_permisos` · **Script:** `11_portal_permisos_ultimo_admin.sql`
+Trigger `trg_portal_permisos_ultimo_admin` (BEFORE UPDATE OR DELETE): si la operación deja 0
+`ADMIN_PERSONAL` activos lanza `PORTAL_ULTIMO_ADMIN`, que sapi-vacaciones devuelve como **409**.
+Usa `pg_advisory_xact_lock` para serializar degradaciones simultáneas.
+
+---
+
 ### Notas
 - Las tablas con `correlation_id UNIQUE` usan `ON CONFLICT DO NOTHING` para **idempotencia** (reintentos seguros).
 - Los `DELETE ... WHERE expires_at < NOW()` los disparan **schedulers** de Mule (no triggers de BD), cada hora.

@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
       xmlns:http="http://www.mulesoft.org/schema/mule/http"
-      xmlns:java="http://www.mulesoft.org/schema/mule/java"
       xmlns="http://www.mulesoft.org/schema/mule/core"
       xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
       xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
@@ -9,8 +8,7 @@
       xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
 http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
 http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
-http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
-http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
 
     <!--
         SAPI-VACACIONES - Notificaciones (PostgreSQL)
@@ -321,22 +319,27 @@ output application/json
             <choice doc:name="Check if token exists" doc:id="sapi-push-choice-001">
                 <when expression="#[sizeOf(vars.deviceTokens default []) > 0]">
                     <foreach doc:name="For Each Token" doc:id="sapi-push-foreach-001" collection="#[vars.deviceTokens]">
-                        <java:invoke-static doc:name="Invoke FirebaseNotificationService" doc:id="sapi-push-java-001" 
-                            class="com.coppel.firebase.FirebaseNotificationService" method="sendPushNotification(java.lang.String,java.lang.String,java.lang.String,java.util.Map,java.lang.String)">
-                            <java:args><![CDATA[#[output application/java
+                        <!-- Llamada a Firebase con DataWeave java! (sin mule-java-module, que trae spring-core 5.3.33 con CVE) -->
+                        <ee:transform doc:name="Enviar Push Firebase" doc:id="sapi-push-java-001">
+                            <ee:message />
+                            <ee:variables>
+                                <ee:set-variable variableName="pushSent"><![CDATA[%dw 2.0
+output application/java
+import java!com::coppel::firebase::FirebaseNotificationService
 ---
-{
-    arg0: payload.firebase_token,
-    arg1: vars.notifPayload.titulo default "Notificación",
-    arg2: vars.notifPayload.mensaje default "",
-    arg3: {
-        "tipo": vars.notifPayload.tipo default "",
-        "absenceId": vars.notifPayload.absenceId default "",
-        "jobId": vars.notifPayload.jobId default ""
+FirebaseNotificationService::sendPushNotification(
+    payload.firebase_token as String,
+    (vars.notifPayload.titulo default "Notificación") as String,
+    (vars.notifPayload.mensaje default "") as String,
+    {
+        "tipo": (vars.notifPayload.tipo default "") as String,
+        "absenceId": (vars.notifPayload.absenceId default "") as String,
+        "jobId": (vars.notifPayload.jobId default "") as String
     },
-    arg4: "${secure::firebase.credentials.base64}"
-}]]]></java:args>
-                        </java:invoke-static>
+    "${secure::firebase.credentials.base64}"
+)]]></ee:set-variable>
+                            </ee:variables>
+                        </ee:transform>
                     </foreach>
                     <logger level="INFO" doc:name="Logger Fin Push" doc:id="sapi-push-log-fin-001"
                         message='#["Push Notification enviada a " ++ sizeOf(vars.deviceTokens) ++ " dispositivos para personId=" ++ vars.notifPayload.personId]' />

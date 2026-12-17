@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-VACACIONES - Funcionalidades del portal (feature flags, Fase 3)
+        Tabla: public.portal_feature_flags (sql/12_portal_feature_flags.sql)
+
+          GET /api/v1/feature-flags          → [ { clave, habilitado, descripcion, actualizadoPor, updatedAt } ]
+          GET /api/v1/feature-flags/{clave}  → un registro; 404 si no existe
+          PUT /api/v1/feature-flags/{clave}  → prende/apaga. Body: { habilitado: boolean, actualizadoPor: string }
+                                               Solo actualiza claves existentes (404 si no existe).
+
+        Quién puede cambiar un flag lo valida bapi (FEATURE_FLAGS_WRITE); aquí solo datos.
+        El historial de cambios lo escribe el trigger trg_portal_feature_flags_historial.
+        Errores APP:* los traduce el error-handler de sapi-vacaciones-main.
+    -->
+
+    <!-- ── GET /feature-flags ── -->
+    <flow name="sapi-get-feature-flags-flow" doc:id="sapi-vac-ff-list-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-ff-list-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default ''}]" />
+        <try doc:name="Try DB Select List" doc:id="sapi-vac-ff-list-try-001">
+            <db:select doc:name="SELECT portal_feature_flags" doc:id="sapi-vac-ff-list-select-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT clave, habilitado, descripcion, actualizado_por, updated_at
+FROM portal_feature_flags
+ORDER BY clave]]></db:sql>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-ff-list-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-ff-list-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Format List" doc:id="sapi-vac-ff-list-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toFlag from dw::FeatureFlags
+output application/json
+---
+payload map toFlag($)]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-feature-flags-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-ff-list-ok-001" />
+    </flow>
+
+    <!-- ── GET /feature-flags/{clave} ── -->
+    <flow name="sapi-get-feature-flag-flow" doc:id="sapi-vac-ff-get-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-ff-get-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'clave': vars.featureClave default ''}]" />
+        <flow-ref name="sapi-feature-flag-validate-clave-subflow" doc:name="Validate clave" doc:id="sapi-vac-ff-get-val-001" />
+        <flow-ref name="sapi-feature-flag-select-subflow" doc:name="Select Flag" doc:id="sapi-vac-ff-get-select-001" />
+        <choice doc:name="¿Existe?" doc:id="sapi-vac-ff-get-choice-001">
+            <when expression="#[isEmpty(payload)]">
+                <raise-error type="APP:NOT_FOUND" description="#['No existe la funcionalidad ' ++ vars.featureClave]" />
+            </when>
+        </choice>
+        <ee:transform doc:name="Format Flag" doc:id="sapi-vac-ff-get-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toFlag from dw::FeatureFlags
+output application/json
+---
+toFlag(payload[0])]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-feature-flags-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-ff-get-ok-001" />
+    </flow>
+
+    <!-- ── PUT /feature-flags/{clave} ── -->
+    <flow name="sapi-put-feature-flag-flow" doc:id="sapi-vac-ff-put-flow-001">
+        <set-variable variableName="requestPayload" value="#[payload default {}]" doc:name="Save Request Payload" doc:id="sapi-vac-ff-put-payload-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-vac-ff-put-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'message': 'Executing | ' ++ flow.name, 'tracingId': correlationId default '', 'clave': vars.featureClave default '', 'habilitado': (vars.requestPayload.habilitado default '') as String, 'actualizadoPor': (vars.requestPayload.actualizadoPor default '') as String}]" />
+        <flow-ref name="sapi-feature-flag-validate-clave-subflow" doc:name="Validate clave" doc:id="sapi-vac-ff-put-val-001" />
+
+        <ee:transform doc:name="Validate Body" doc:id="sapi-vac-ff-put-valbody-001">
+            <ee:variables>
+                <ee:set-variable variableName="featureBodyError"><![CDATA[%dw 2.0
+output application/java
+var b = vars.requestPayload
+---
+if (!(b is Object)) "El body debe ser un objeto JSON."
+else if (!(b.habilitado is Boolean)) "habilitado debe ser true o false."
+else if (isEmpty(trim((b.actualizadoPor default "") as String))) "actualizadoPor es obligatorio."
+else null]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="Body válido?" doc:id="sapi-vac-ff-put-choice-001">
+            <when expression="#[vars.featureBodyError != null]">
+                <raise-error type="APP:VALIDATION_ERROR" description="#[vars.featureBodyError]" />
+            </when>
+        </choice>
+
+        <try doc:name="Try DB Update" doc:id="sapi-vac-ff-put-try-001">
+            <db:update doc:name="UPDATE portal_feature_flags" doc:id="sapi-vac-ff-put-update-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[UPDATE portal_feature_flags
+   SET habilitado      = :habilitado,
+       actualizado_por = :actualizadoPor
+ WHERE clave = :clave]]></db:sql>
+                <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "clave"          : vars.featureClave,
+    "habilitado"     : vars.requestPayload.habilitado as Boolean,
+    "actualizadoPor" : trim(vars.requestPayload.actualizadoPor as String)
+}]]]></db:input-parameters>
+            </db:update>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-ff-put-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-ff-put-err-query-001">
+                    <logger level="ERROR" doc:id="sapi-vac-ff-put-log-query-001"
+                        message="#['DB Query Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Se actualizó?" doc:id="sapi-vac-ff-put-choice-002">
+            <when expression="#[(payload.affectedRows default 0) == 0]">
+                <raise-error type="APP:NOT_FOUND" description="#['No existe la funcionalidad ' ++ vars.featureClave]" />
+            </when>
+        </choice>
+
+        <flow-ref name="sapi-feature-flag-select-subflow" doc:name="Select Saved" doc:id="sapi-vac-ff-put-select-001" />
+        <ee:transform doc:name="Format Saved" doc:id="sapi-vac-ff-put-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import toFlag from dw::FeatureFlags
+output application/json
+---
+toFlag(payload[0])]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <flow-ref name="sapi-feature-flags-ok-headers-subflow" doc:name="OK Headers" doc:id="sapi-vac-ff-put-ok-001" />
+    </flow>
+
+    <!-- ── Sub-flows ── -->
+
+    <!-- Entrada: vars.featureClave (ya en mayúsculas) -->
+    <sub-flow name="sapi-feature-flag-validate-clave-subflow" doc:id="sapi-vac-ff-val-subflow-001">
+        <choice doc:name="clave válida?" doc:id="sapi-vac-ff-val-choice-001">
+            <when expression="#[%dw 2.0 import isValidClave from dw::FeatureFlags --- !isValidClave(vars.featureClave)]">
+                <raise-error type="APP:VALIDATION_ERROR" description="clave inválida." />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- Entrada: vars.featureClave · Salida: payload = filas (0 o 1) -->
+    <sub-flow name="sapi-feature-flag-select-subflow" doc:id="sapi-vac-ff-select-subflow-001">
+        <try doc:name="Try DB Select" doc:id="sapi-vac-ff-select-try-001">
+            <db:select doc:name="SELECT por clave" doc:id="sapi-vac-ff-select-001" config-ref="PostgreSQL_Config">
+                <db:sql><![CDATA[SELECT clave, habilitado, descripcion, actualizado_por, updated_at
+FROM portal_feature_flags
+WHERE clave = :clave
+LIMIT 1]]></db:sql>
+                <db:input-parameters><![CDATA[#[{ "clave": vars.featureClave }]]]></db:input-parameters>
+            </db:select>
+            <error-handler>
+                <on-error-propagate type="DB:CONNECTIVITY" doc:id="sapi-vac-ff-select-err-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to database: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="DB:QUERY_EXECUTION" doc:id="sapi-vac-ff-select-err-query-001">
+                    <raise-error type="APP:DB_ERROR" description="#['DB query error: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <sub-flow name="sapi-feature-flags-ok-headers-subflow" doc:id="sapi-vac-ff-ok-subflow-001">
+        <set-variable variableName="httpStatus" value="200" doc:name="Set httpStatus" doc:id="sapi-vac-ff-ok-status-001" />
+        <set-variable variableName="outboundHeaders" doc:name="Set outboundHeaders" doc:id="sapi-vac-ff-ok-headers-001"
+            value='#[{"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]' />
+        <logger level="INFO" doc:name="Logger Response" doc:id="sapi-vac-ff-ok-log-001"
+            message="#[%dw 2.0 output application/json --- {'level': 'INFO', 'status': 'SUCCESS', 'message': 'feature-flags', 'tracingId': correlationId default '', 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+    </sub-flow>
+
+</mule>
