@@ -4,13 +4,8 @@ http:
   downstream.protocol: "HTTPS"
 
 
-tls:
-  keystorePath: "keystore.jks"
-  type: "JKS"
-  alias: ""
-'secure::tls':
-  password: ""
-  keyPassword: ""
+# TLS de entrada/salida: no se configura keystore propio en la app (CloudHub termina TLS en el balanceador).
+# Si algún día se requiere, sus claves deben ir solo en las propiedades seguras de Runtime Manager.
 
 # Envío de notificaciones hacia afuera. Por ahora DESACTIVADO (petición del usuario, 2026-11-21).
 #   email.enabled → "true" para mandar correos (SMTP) de aprobación/rechazo/solicitud/cancelación

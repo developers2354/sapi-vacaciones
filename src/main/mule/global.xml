@@ -81,7 +81,7 @@ http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/
 		</db:generic-connection>
 	</db:config>
 
-	<!-- AWS SES SMTP. Usuario y password se resuelven exclusivamente desde Secure Properties. -->
+	<!-- AWS SES SMTP. Las credenciales se resuelven exclusivamente desde Secure Properties. -->
 	<email:smtp-config name="SMTP_Email_Config" doc:name="SMTP AWS SES" doc:id="sapi-vac-smtp-config-001" from="${secure::smtp.from}">
 		<email:smtp-connection
 			host="${secure::smtp.host}"

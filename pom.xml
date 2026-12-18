@@ -94,6 +94,22 @@
 	<!-- guava, commons-compress, org.json, objenesis y asm: versiones corregidas de dependencias que solo usa MUnit (pruebas) -->
 	<dependencyManagement>
 		<dependencies>
+			<!-- Remediacion SCA (Checkmarx 2026-12-17): netty 4.2.20 (CVE-2026-147409/147420/147407/147405/147426/147427) -> 4.2.22 -->
+			<dependency>
+				<groupId>io.netty</groupId>
+				<artifactId>netty-bom</artifactId>
+				<version>4.2.22.Final</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+			<!-- Remediacion SCA (Checkmarx 2026-12-17): jackson-databind 2.22.4 (CVE-2026-142546/142548/150521) -> 2.23.1 -->
+			<dependency>
+				<groupId>com.fasterxml.jackson</groupId>
+				<artifactId>jackson-bom</artifactId>
+				<version>2.23.1</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
 			<dependency>
 				<groupId>io.opentelemetry</groupId>
 				<artifactId>opentelemetry-bom</artifactId>
@@ -151,7 +167,7 @@
 		<dependency>
 			<groupId>org.mule.connectors</groupId>
 			<artifactId>mule-db-connector</artifactId>
-			<version>1.15.1</version>
+			<version>1.16.3</version>
 			<classifier>mule-plugin</classifier>
 		</dependency>
 		<dependency>
@@ -175,6 +191,13 @@
 			<groupId>com.google.guava</groupId>
 			<artifactId>guava</artifactId>
 			<version>33.8.0-jre</version>
+		</dependency>
+		<!-- Remediacion SCA (Checkmarx 2026-12-17): el escaneo siguio viendo opentelemetry-api 1.62.0 (CVE-2026-118259)
+		     pese al BOM; se declara directo para que cualquier resolvedor tome la version corregida -->
+		<dependency>
+			<groupId>io.opentelemetry</groupId>
+			<artifactId>opentelemetry-api</artifactId>
+			<version>1.67.0</version>
 		</dependency>
 		<dependency>
 			<groupId>com.mulesoft.munit</groupId>

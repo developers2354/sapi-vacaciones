@@ -326,6 +326,7 @@ output application/json
                                 <ee:set-variable variableName="pushSent"><![CDATA[%dw 2.0
 output application/java
 import java!com::coppel::firebase::FirebaseNotificationService
+import dw::FirebaseCredentials
 ---
 FirebaseNotificationService::sendPushNotification(
     payload.firebase_token as String,
@@ -336,7 +337,7 @@ FirebaseNotificationService::sendPushNotification(
         "absenceId": (vars.notifPayload.absenceId default "") as String,
         "jobId": (vars.notifPayload.jobId default "") as String
     },
-    "${secure::firebase.credentials.base64}"
+    FirebaseCredentials::base64()
 )]]></ee:set-variable>
                             </ee:variables>
                         </ee:transform>
