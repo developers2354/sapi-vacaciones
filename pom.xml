@@ -199,6 +199,36 @@
 			<artifactId>opentelemetry-api</artifactId>
 			<version>1.67.0</version>
 		</dependency>
+		<!-- Remediacion SCA (Checkmarx 2026-12-18): el escaneo siguio viendo netty 4.2.20.Final (lo fija firebase-admin 9.12.0)
+		     pese a netty-bom; se declaran directos para que el resolvedor de Checkmarx tome la version corregida.
+		     CVE-2026-147409 / 147420 / 147407 / 147405 / 147426 / 147427 -->
+		<dependency>
+			<groupId>io.netty</groupId>
+			<artifactId>netty-buffer</artifactId>
+			<version>4.2.22.Final</version>
+		</dependency>
+		<dependency>
+			<groupId>io.netty</groupId>
+			<artifactId>netty-handler</artifactId>
+			<version>4.2.22.Final</version>
+		</dependency>
+		<dependency>
+			<groupId>io.netty</groupId>
+			<artifactId>netty-codec-http</artifactId>
+			<version>4.2.22.Final</version>
+		</dependency>
+		<dependency>
+			<groupId>io.netty</groupId>
+			<artifactId>netty-transport</artifactId>
+			<version>4.2.22.Final</version>
+		</dependency>
+		<!-- Remediacion SCA (Checkmarx 2026-12-18): el escaneo siguio viendo jackson-databind 2.22.4 (via google-cloud-storage)
+		     pese a jackson-bom; se declara directo. CVE-2026-142546 / 142548 / 150521 -->
+		<dependency>
+			<groupId>com.fasterxml.jackson.core</groupId>
+			<artifactId>jackson-databind</artifactId>
+			<version>2.23.1</version>
+		</dependency>
 		<dependency>
 			<groupId>com.mulesoft.munit</groupId>
 			<artifactId>munit-runner</artifactId>
