@@ -337,7 +337,7 @@ FirebaseNotificationService::sendPushNotification(
         "absenceId": (vars.notifPayload.absenceId default "") as String,
         "jobId": (vars.notifPayload.jobId default "") as String
     },
-    FirebaseCredentials::base64()
+    FirebaseCredentials::base64((key) -> p(key))
 )]]></ee:set-variable>
                             </ee:variables>
                         </ee:transform>
